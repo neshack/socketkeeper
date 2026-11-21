@@ -13,6 +13,9 @@ Branch: `main`. Delivery strategy: `exception-ok` (personal tool, single branch,
 - **S6** A profile carries the real-world fields the operator already uses: host or subdomain, non-standard port, user, auth method, and key reference. Reachability is not assumed: subdomain, public IP and internal IP are alternatives, not one address.
 - **S7** The agent receives one copyable command and no secret. Closing the bridge destroys the socket; that is revocation.
 - **S8** Ship no secret-leaking surface: no plaintext secret on disk, no secret in logs, no secret in the copyable command, no secret in IPC error messages.
+- **S9** An MCP server lets an agent connect directly: "Sería bueno integrar un MCP para que se pueda conectar directamente a la gente". It speaks stdio JSON-RPC and exposes `list_bridges` and `run_command`.
+- **S10** The MCP cannot grant access. It has no tool that opens, creates, modifies or closes a bridge, and it fails closed when nothing is live. Granting access stays a human action in the app.
+- **S11** Secrets never reach the MCP. It reads only a non-secret registry (label, host, port, user, socket path) and never the vault, a key, or a passphrase.
 
 Acceptance checks: S3 verified by unit tests over real PPK v2/v3 fixtures (plain and encrypted) plus a round-trip through OpenSSH's own parser; S4 by tests that a wrong master password fails closed and that ciphertext never equals plaintext; S2 by the bridge lifecycle state machine over a stub ssh binary, with the real ControlMaster verified manually against a live server.
 
@@ -27,6 +30,9 @@ Acceptance checks: S3 verified by unit tests over real PPK v2/v3 fixtures (plain
 - T7 flows: unlock, profile editor, key import, bridge detail — S5, S6, S7 — inline — ✅ implemented; unlock/create verified by render.
 - T8 verification — S1..S8 — inline — ✅ `cargo test` 25/25, `tsc -b` clean, `vite build` clean, binary boots.
 - T9 DESIGN.md, detector, review — S5 — inline — ✅ `DESIGN.md` + `.impeccable/design.json`; `impeccable detect` returned no findings.
+- T10 publish a non-secret bridge registry from the app — S11 — inline — ✅ `bridges.json` rewritten on open, close and close-all; test asserts it lists a live bridge and never carries key material.
+- T11 stdio MCP server — S9, S10 — inline — ✅ 12 tests: initialize, tools/list without any granting tool, notifications, unknown method, closed bridge refusal, unknown profile refusal, real execution path.
+- T12 MCP docs and wiring — S9 — inline — ✅ README config snippet, `mcp:build` script, PRODUCT.md updated.
 
 ## Log
 
@@ -39,3 +45,4 @@ Acceptance checks: S3 verified by unit tests over real PPK v2/v3 fixtures (plain
 - **L7** Scope narrowed honestly: classic PEM/PKCS#1 keys are refused with an explicit message instead of half-parsed, so S3 says OpenSSH rather than PEM. Windows/Linux remain designed-for but unverified. Local port forwarding and MCP are deferred; the socket plus a copyable command already serves any agent.
 - **L8** Visual defects found by rendering, not by reading code: the closed chamber drew as an X instead of two mitre gates; the magenta focus ring read as an error state and was moved to neutral ink; the socket path forced a two-line caption; the command block broke mid-token. All four fixed and re-rendered.
 - **L9** Two correctness defects closed before delivery: `save_profile` validated the password requirement *after* pushing the profile, so a rejected save left a phantom profile in memory; and a crash could leave the materialized key or askpass helper inside `bridges/`. Validation now runs before any mutation, and `purge_stale()` wipes the bridge root at startup.
+- **L10** (2026-11-21) User request, verbatim: "Sería bueno integrar un MCP para que se pueda conectar directamente a la gente". Implemented as a separate stdio binary in `mcp/`, deliberately vault-blind: the app publishes a non-secret `bridges.json` and the server can only use what the human already opened. No `open_bridge` tool exists, by design.

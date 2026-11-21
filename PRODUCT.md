@@ -36,6 +36,7 @@ Confirmed:
 - Bridges are OpenSSH ControlMaster sockets with explicit lifecycle: open, inspect, close.
 - Local port forwards for exploring a web application through an already-authenticated session.
 - The agent receives a copyable, self-contained command and never receives a secret.
+- A stdio MCP server lets an agent list and use the bridges already open, without ever reading the vault or opening a bridge of its own.
 
 Constraints:
 
@@ -45,8 +46,8 @@ Constraints:
 
 Open decisions:
 
-- Whether an MCP server ships in v1 or later.
 - Whether audit logging can ever exceed bridge lifecycle, given commands are not proxied.
+- Whether Windows and Linux ship with a verified package.
 
 ## Brand Commitments
 

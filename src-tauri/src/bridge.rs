@@ -5,6 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
@@ -13,6 +14,28 @@ use crate::model::{now_millis, AuthRef, BridgeSnapshot, Profile};
 const SOCKET_WAIT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
+/// Non-secret facts about a live bridge, published for the MCP server. It has no
+/// key material and no credential reference, so a reader of this file can use a
+/// door the human opened but can never open one itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryEntry {
+    pub profile_id: String,
+    pub label: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub socket_path: String,
+    pub opened_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegistryFile {
+    version: u32,
+    bridges: Vec<RegistryEntry>,
+}
+
 struct RunningBridge {
     child: Child,
     workdir: PathBuf,
@@ -20,6 +43,7 @@ struct RunningBridge {
     destination: String,
     port: u16,
     opened_at: i64,
+    entry: RegistryEntry,
 }
 
 /// Owns the OpenSSH master processes. One master per profile, each with its own
@@ -27,12 +51,13 @@ struct RunningBridge {
 pub struct BridgeManager {
     ssh: PathBuf,
     root: PathBuf,
+    registry_path: PathBuf,
     running: Mutex<HashMap<String, RunningBridge>>,
 }
 
 impl BridgeManager {
-    pub fn new(root: PathBuf) -> Self {
-        Self::with_ssh(root, PathBuf::from("ssh"))
+    pub fn new(root: PathBuf, registry_path: PathBuf) -> Self {
+        Self::with_ssh(root, registry_path, PathBuf::from("ssh"))
     }
 
     /// Removes anything left behind by a previous run: bridge directories hold
@@ -42,14 +67,42 @@ impl BridgeManager {
         if self.root.exists() {
             fs::remove_dir_all(&self.root)?;
         }
-        create_private_dir(&self.root).map_err(std::io::Error::other)
+        create_private_dir(&self.root).map_err(std::io::Error::other)?;
+        let _ = fs::remove_file(&self.registry_path);
+        Ok(())
     }
 
-    pub fn with_ssh(root: PathBuf, ssh: PathBuf) -> Self {
+    pub fn with_ssh(root: PathBuf, registry_path: PathBuf, ssh: PathBuf) -> Self {
         Self {
             ssh,
             root,
+            registry_path,
             running: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Rewrites the non-secret bridge registry so the MCP server sees exactly the
+    /// bridges that are live right now.
+    fn publish(&self, map: &HashMap<String, RunningBridge>) {
+        let mut entries: Vec<RegistryEntry> = map
+            .values()
+            .filter(|running| running.socket.exists())
+            .map(|running| running.entry.clone())
+            .collect();
+        entries.sort_by(|a, b| a.label.cmp(&b.label));
+        let file = RegistryFile {
+            version: 1,
+            bridges: entries,
+        };
+        if let Some(parent) = self.registry_path.parent() {
+            let _ = create_private_dir(parent);
+        }
+        if serde_json::to_vec_pretty(&file)
+            .ok()
+            .and_then(|bytes| write_private_file(&self.registry_path, &bytes).ok())
+            .is_none()
+        {
+            log::warn!("could not publish the bridge registry");
         }
     }
 
@@ -169,13 +222,24 @@ impl BridgeManager {
         let child = command
             .spawn()
             .map_err(|e| AppError::Bridge(format!("could not start ssh: {e}")))?;
+        let opened_at = now_millis();
+        let entry = RegistryEntry {
+            profile_id: profile.id.clone(),
+            label: profile.label.clone(),
+            host: profile.host.clone(),
+            port: profile.port,
+            user: profile.user.clone(),
+            socket_path: socket.display().to_string(),
+            opened_at,
+        };
         let mut rb = RunningBridge {
             child,
             workdir: workdir.clone(),
             socket: socket.clone(),
             destination,
             port: profile.port,
-            opened_at: now_millis(),
+            opened_at,
+            entry,
         };
 
         match self.wait_until_ready(&mut rb, &log_path) {
@@ -186,6 +250,7 @@ impl BridgeManager {
                 }
                 let snapshot = self.snapshot_from(profile, Some(&rb));
                 guard.insert(profile.id.clone(), rb);
+                self.publish(&guard);
                 Ok(snapshot)
             }
             Err(error) => {
@@ -206,6 +271,7 @@ impl BridgeManager {
             stop_child(&mut rb);
             let _ = fs::remove_dir_all(&rb.workdir);
         }
+        self.publish(&guard);
         Ok(BridgeSnapshot::closed(&profile.id))
     }
 
@@ -216,6 +282,7 @@ impl BridgeManager {
                 stop_child(&mut rb);
                 let _ = fs::remove_dir_all(&rb.workdir);
             }
+            self.publish(&guard);
         }
     }
 
@@ -385,7 +452,7 @@ exit 0
     #[test]
     fn open_creates_a_socket_and_an_agent_command() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), dir.path().join("bridges.json"), stub_ssh(dir.path()));
         let snapshot = manager.open(&sample_profile(), Some(PEM), None).unwrap();
         assert_eq!(snapshot.phase, "open");
         let socket = snapshot.socket_path.unwrap();
@@ -399,7 +466,7 @@ exit 0
     #[test]
     fn closing_removes_the_socket_and_the_workdir() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), dir.path().join("bridges.json"), stub_ssh(dir.path()));
         let profile = sample_profile();
         let snapshot = manager.open(&profile, Some(PEM), None).unwrap();
         let socket = snapshot.socket_path.unwrap();
@@ -412,7 +479,7 @@ exit 0
     #[test]
     fn opening_twice_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), dir.path().join("bridges.json"), stub_ssh(dir.path()));
         let profile = sample_profile();
         let first = manager.open(&profile, Some(PEM), None).unwrap();
         let second = manager.open(&profile, Some(PEM), None).unwrap();
@@ -422,7 +489,7 @@ exit 0
     #[test]
     fn the_private_key_does_not_survive_a_successful_open() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), dir.path().join("bridges.json"), stub_ssh(dir.path()));
         let profile = sample_profile();
         manager.open(&profile, Some(PEM), None).unwrap();
         let identity = dir.path().join("bridges").join("profile-1").join("identity");
@@ -432,7 +499,7 @@ exit 0
     #[test]
     fn a_bridge_without_its_key_fails_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), dir.path().join("bridges.json"), stub_ssh(dir.path()));
         let error = manager.open(&sample_profile(), None, None).unwrap_err();
         assert!(error.to_string().contains("key is missing"));
     }
@@ -440,7 +507,26 @@ exit 0
     #[test]
     fn unknown_profile_reports_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), dir.path().join("bridges.json"), stub_ssh(dir.path()));
         assert_eq!(manager.snapshot(&sample_profile()).phase, "closed");
+    }
+
+    #[test]
+    fn the_registry_publishes_live_bridges_and_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), dir.path().join("bridges.json"), stub_ssh(dir.path()));
+        let profile = sample_profile();
+
+        manager.open(&profile, Some(PEM), None).unwrap();
+        let registry = fs::read_to_string(dir.path().join("bridges.json")).unwrap();
+        assert!(registry.contains("staging.example.edu"));
+        assert!(registry.contains("deploy"));
+        // The published file must never carry key material.
+        assert!(!registry.contains("fake-material"));
+        assert!(!registry.contains("identity"));
+
+        manager.close(&profile).unwrap();
+        let registry = fs::read_to_string(dir.path().join("bridges.json")).unwrap();
+        assert!(!registry.contains("staging.example.edu"));
     }
 }

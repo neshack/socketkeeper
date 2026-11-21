@@ -52,6 +52,34 @@ Losing the master password means losing the vault. There is no recovery path, by
 - It does not claim Windows or Linux support yet. The architecture is portable, but only macOS is
   built and verified.
 
+## Agents: the MCP server
+
+`mcp/` is a small stdio MCP server with two tools:
+
+- `list_bridges` — the bridges the human has open right now, and nothing else.
+- `run_command` — one command over one of those bridges, with an exit code and a timeout.
+
+It has **no tool that opens a bridge**. It cannot read the vault, and it never sees a key or a
+password: it reads a non-secret registry (`bridges.json`) that the app rewrites whenever a bridge
+opens or closes. Closing the bridge in the app makes the tool fail closed on the next call.
+
+```bash
+cargo build --release --manifest-path mcp/Cargo.toml
+```
+
+```json
+{
+  "mcpServers": {
+    "socketkeeper": {
+      "command": "/absolute/path/to/socketkeeper/mcp/target/release/socketkeeper-mcp"
+    }
+  }
+}
+```
+
+Two environment variables exist for testing and unusual layouts: `SOCKETKEEPER_REGISTRY` points at
+a different registry file, and `SOCKETKEEPER_SSH` at a different `ssh` binary.
+
 ## Development
 
 ```bash
