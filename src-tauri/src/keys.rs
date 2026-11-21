@@ -92,8 +92,11 @@ fn build(
 /// bytes, so they are safe to surface, but the long tail is trimmed.
 fn describe(error: &ssh_key::Error) -> String {
     let text = error.to_string();
-    if text.len() > 160 {
-        format!("{}...", &text[..157])
+    // Slice on character boundaries: an error message may contain non-ASCII.
+    if text.chars().count() > 160 {
+        let mut out: String = text.chars().take(157).collect();
+        out.push_str("...");
+        out
     } else {
         text
     }
@@ -151,6 +154,40 @@ mod tests {
         assert_eq!(parsed.source_format, "ppk");
         assert_eq!(parsed.record.algorithm, "ssh-rsa");
         assert!(parsed.record.openssh_pem.contains("OPENSSH PRIVATE KEY"));
+    }
+
+    #[test]
+    fn converted_keys_round_trip_through_openssh_keygen() {
+        // The strongest acceptance check for S3: OpenSSH's own tool must accept
+        // every converted key, not only the Rust parser that produced it.
+        let cases: [(&str, Option<&str>); 4] = [
+            (include_str!("../tests/fixtures/ed25519.ppk"), None),
+            (include_str!("../tests/fixtures/rsa3072-v2.ppk"), None),
+            (include_str!("../tests/fixtures/ed25519-enc.ppk"), Some("123")),
+            (include_str!("../tests/fixtures/rsa3072-enc-v2.ppk"), Some("123")),
+        ];
+        for (text, pass) in cases {
+            let parsed = parse_key_text("fixture", text, pass.map(str::to_string)).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("id");
+            std::fs::write(&path, &parsed.record.openssh_pem).unwrap();
+            // ssh-keygen refuses to read a key anyone else can read.
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let output = std::process::Command::new("ssh-keygen")
+                .arg("-y")
+                .arg("-f")
+                .arg(&path)
+                .output()
+                .expect("ssh-keygen must be available");
+            assert!(
+                output.status.success(),
+                "ssh-keygen rejected the converted key: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

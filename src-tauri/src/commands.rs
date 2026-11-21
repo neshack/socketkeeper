@@ -65,6 +65,25 @@ pub fn save_profile(
     }
     let label = if label.is_empty() { host.clone() } else { label };
 
+    // The host and user are pasted into an agent command and into a directory
+    // name, so they get a strict charset instead of shell quoting alone.
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err(AppError::Store(
+            "the host contains characters that are not valid in a hostname".into(),
+        ));
+    }
+    if !user
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(AppError::Store(
+            "the user contains characters that are not valid in a user name".into(),
+        ));
+    }
+
     state.vault.with_store_mut(|store| {
         if let AuthRef::Key { key_id } = &input.auth {
             if !store.keys.iter().any(|k| &k.id == key_id) {

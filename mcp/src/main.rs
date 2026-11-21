@@ -294,15 +294,19 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
     let scratch = std::env::temp_dir().join(format!(
         "socketkeeper-mcp-{}-{}",
         std::process::id(),
-        bridge.profile_id
+        short_token(&bridge.profile_id)
     ));
-    fs::create_dir_all(&scratch).map_err(|_| "Could not prepare a scratch directory.".to_string())?;
+    let _ = fs::remove_dir_all(&scratch);
+    fs::create_dir_all(&scratch)
+        .map_err(|_| "Could not prepare a scratch directory.".to_string())?;
+    restrict(&scratch, 0o700)?;
+
     let out_path = scratch.join("stdout");
     let err_path = scratch.join("stderr");
-    let out = fs::File::create(&out_path).map_err(|_| "Could not capture output.".to_string())?;
-    let err = fs::File::create(&err_path).map_err(|_| "Could not capture output.".to_string())?;
+    let out = create_private(&out_path).map_err(|_| "Could not capture output.".to_string())?;
+    let err = create_private(&err_path).map_err(|_| "Could not capture output.".to_string())?;
 
-    let mut child = Command::new(&context.ssh)
+    let mut child = match Command::new(&context.ssh)
         .arg("-S")
         .arg(&bridge.socket_path)
         .arg("-p")
@@ -315,7 +319,13 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
         .spawn()
-        .map_err(|error| format!("Could not start ssh: {error}"))?;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&scratch);
+            return Err(format!("Could not start ssh: {error}"));
+        }
+    };
 
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let status = loop {
@@ -360,8 +370,40 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
     Ok(text)
 }
 
-fn read_capped(path: &Path) -> String {
-    use std::io::Read;
+/// Keeps a profile id from becoming a path fragment or a shard separator.
+fn short_token(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect()
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|_| "Could not secure the scratch directory.".to_string())
+}
+
+#[cfg(not(unix))]
+fn restrict(_path: &Path, _mode: u32) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = fs::File::create(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::create(path)
+}
+
+fn read_capped(path: &Path) -> String {    use std::io::Read;
     let Ok(file) = fs::File::open(path) else {
         return String::new();
     };

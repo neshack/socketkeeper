@@ -88,6 +88,14 @@ pub struct Session {
     store: Store,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Replacing an unlocked session (create over a live one, or a second
+        // unlock) must not leave the previous store's secrets lingering.
+        self.store.wipe();
+    }
+}
+
 pub struct Vault {
     path: PathBuf,
     session: Mutex<Option<Session>>,

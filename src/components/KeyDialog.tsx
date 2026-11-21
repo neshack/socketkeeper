@@ -60,8 +60,9 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
         <h2 id="key-dialog-title">Import a key</h2>
         <p className="sub">
           PuTTY <span className="mono">.ppk</span> files are converted to OpenSSH right here, in
-          this process. No external tool, and the converted key never touches the disk outside the
-          sealed vault.
+          this process, with no external tool. The key lives sealed in the vault; while a bridge
+          opens, it is written to a private temporary file for the handshake and deleted as soon as
+          the session is up.
         </p>
 
         {error && (

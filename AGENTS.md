@@ -108,6 +108,15 @@ UI in the lock-chamber direction, and the MCP server. Both suites green, `.app` 
 
 ## Traps already paid for
 
+- **The control socket has a hard path limit.** macOS rejects AF_UNIX paths of 104 bytes or more,
+  so the socket lives under the system temp dir with a 16-char id, never under the app data
+  directory with a full UUID (that combination measured 117 bytes and failed every bridge). If you
+  touch `socket_path_for` or `short_socket_root`, keep the regression test green.
+- **The askpass helper must be executable.** `ssh` `exec()`s it; 0600 makes password auth fail with
+  `Permission denied`. It is written 0700, while the identity file stays 0600.
+- **The bridge tests use a stub that only creates a regular file.** That is enough for the state
+  machine and not enough for the OS: a real socket bind is a separate check, and the path-length
+  test exists because the stub hid a fatal bug for an entire build.
 - **`ssh-key` key algorithms are opt-in features.** Without `ed25519`, `rsa`, `p256`, `dsa` you get
   `unsupported algorithm: ssh-ed25519` while parsing a perfectly valid PPK. The PPK container parses
   fine; only the key material fails.
