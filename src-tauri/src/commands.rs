@@ -66,19 +66,40 @@ pub fn save_profile(
     let label = if label.is_empty() { host.clone() } else { label };
 
     state.vault.with_store_mut(|store| {
-        if let Some(key_id) = match &input.auth {
-            AuthRef::Key { key_id } => Some(key_id),
-            _ => None,
-        } {
+        if let AuthRef::Key { key_id } = &input.auth {
             if !store.keys.iter().any(|k| &k.id == key_id) {
                 return Err(AppError::KeyNotFound);
             }
         }
 
-        let id = match input.id.clone() {
-            Some(id) => id,
-            None => uuid::Uuid::new_v4().to_string(),
-        };
+        let id = input
+            .id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+        // Validate everything that can fail before touching the store, so a
+        // rejected save never leaves a half-written profile in memory.
+        if matches!(input.auth, AuthRef::Password) {
+            let provided = input
+                .password
+                .as_deref()
+                .map(|value| !value.is_empty())
+                .unwrap_or(false);
+            let already_stored = store.passwords.contains_key(&id);
+            if !provided && !already_stored {
+                return Err(AppError::Store(
+                    "this profile needs a password to connect".into(),
+                ));
+            }
+        }
+
+        if let Some(password) = input.password.as_deref() {
+            if matches!(input.auth, AuthRef::Password) && !password.is_empty() {
+                store.passwords.insert(id.clone(), password.to_string());
+            }
+        } else if !matches!(input.auth, AuthRef::Password) {
+            store.passwords.remove(&id);
+        }
 
         let profile = Profile {
             id: id.clone(),
@@ -105,26 +126,6 @@ pub fn save_profile(
                 Ok(profile)
             }
         }
-        .and_then(|saved| {
-            match &saved.auth {
-                AuthRef::Password => match input.password.as_deref() {
-                    Some(password) if !password.is_empty() => {
-                        store.passwords.insert(saved.id.clone(), password.to_string());
-                    }
-                    _ => {
-                        if !store.passwords.contains_key(&saved.id) {
-                            return Err(AppError::Store(
-                                "this profile needs a password to connect".into(),
-                            ));
-                        }
-                    }
-                },
-                _ => {
-                    store.passwords.remove(&saved.id);
-                }
-            }
-            Ok(saved)
-        })
     })
 }
 

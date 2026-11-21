@@ -35,6 +35,16 @@ impl BridgeManager {
         Self::with_ssh(root, PathBuf::from("ssh"))
     }
 
+    /// Removes anything left behind by a previous run: bridge directories hold
+    /// key material and askpass helpers, and a crash must not leave those on
+    /// disk. Called once at startup, before any bridge can exist.
+    pub fn purge_stale(&self) -> std::io::Result<()> {
+        if self.root.exists() {
+            fs::remove_dir_all(&self.root)?;
+        }
+        create_private_dir(&self.root).map_err(std::io::Error::other)
+    }
+
     pub fn with_ssh(root: PathBuf, ssh: PathBuf) -> Self {
         Self {
             ssh,
