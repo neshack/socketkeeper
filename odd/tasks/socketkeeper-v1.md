@@ -1,0 +1,40 @@
+# socketkeeper-v1
+
+Objective: a macOS desktop app that turns an authenticated SSH session into a named, revocable socket an agent can use without ever holding a secret.
+Branch: `main`. Delivery strategy: `exception-ok` (personal tool, single branch, work-unit commits). Test runner: `cargo test` (Rust), `tsc --noEmit` + `vite build` (frontend).
+
+## Specs
+
+- **S1** The app lives in its own directory as a cross-platform desktop application: "genera un directorio y en el una app de escritorio multiplataforma". Built with Tauri v2 + React/TypeScript; verified on macOS arm64 in v1, architecture portable to Windows/Linux.
+- **S2** It creates socket bridges so agents can connect to servers securely: "hacer estos puestos con sockets para que agentes puedan conectarse a los servidores de forma segura". A bridge is an OpenSSH ControlMaster socket with an explicit lifecycle (open, inspect, close).
+- **S3** It resolves keys: "quiero que la app resuelva el tema de las llaves". Import `.ppk` (PuTTY v2 and v3, encrypted or not) and OpenSSH; convert to OpenSSH natively; report the SHA-256 fingerprint; never require `puttygen` or any external binary.
+- **S4** It stores profiles and data encrypted, securely, and locally: "que guarde perfiles y datos de forma encriptada, segura y local". The vault is Argon2id-derived and XChaCha20-Poly1305-authenticated; secrets are zeroized; nothing leaves the machine.
+- **S5** The interface is visual and intuitive: "muy visual e intuitiva en su UI UX", designed with the `ui-ux-pro-max` and `impeccable` skills under the committed lock-chamber direction.
+- **S6** A profile carries the real-world fields the operator already uses: host or subdomain, non-standard port, user, auth method, and key reference. Reachability is not assumed: subdomain, public IP and internal IP are alternatives, not one address.
+- **S7** The agent receives one copyable command and no secret. Closing the bridge destroys the socket; that is revocation.
+- **S8** Ship no secret-leaking surface: no plaintext secret on disk, no secret in logs, no secret in the copyable command, no secret in IPC error messages.
+
+Acceptance checks: S3 verified by unit tests over real PPK v2/v3 fixtures (plain and encrypted) plus a round-trip through OpenSSH's own parser; S4 by tests that a wrong master password fails closed and that ciphertext never equals plaintext; S2 by the bridge lifecycle state machine over a stub ssh binary, with the real ControlMaster verified manually against a live server.
+
+## Tasks
+
+- T1 scaffold Tauri v2 + React + TS — S1 — inline — ✅ `cargo build` produces `target/debug/socketkeeper`, window boots, app data dir created.
+- T2 crypto vault module — S4 — inline — ✅ 5 tests: key determinism, salt/password sensitivity, seal/open, tampered ciphertext, wrong key.
+- T3 ppk import/convert/fingerprint — S3 — inline — ✅ 7 tests over PPK v2, v3, both encrypted, plus OpenSSH round-trip and a wrong-passphrase refusal.
+- T4 encrypted profile store + IPC contract — S4, S6 — inline — ✅ 6 vault tests including plaintext-never-on-disk and locked-vault-refuses-reads.
+- T5 bridge orchestration — S2, S7 — inline — ✅ 6 tests: open creates socket + agent command, close removes both, idempotent reopen, key file does not survive the handshake.
+- T6 UI shell and design system — S5 — inline — ✅ built; verified by render at 1180×780 in clear, empty and stale states.
+- T7 flows: unlock, profile editor, key import, bridge detail — S5, S6, S7 — inline — ✅ implemented; unlock/create verified by render.
+- T8 verification — S1..S8 — inline — ✅ `cargo test` 25/25, `tsc -b` clean, `vite build` clean, binary boots.
+- T9 DESIGN.md, detector, review — S5 — inline — ✅ `DESIGN.md` + `.impeccable/design.json`; `impeccable detect` returned no findings.
+
+## Log
+
+- **L1** (2026-11-21) User request, verbatim: "Quiero que generes un directorio y en el una app de escritorio multiplataforma que permita de forma fácil y práctica hacer estos puestos con sockets para que agentes puedan conectarse a los servidores de forma segura, quiero que la app resuelva el tema de las llaves, que guarde perfiles y datos de forma encriptada, segura y local, muy visual e intuitiva en su UI UX, utiliza las skills de UI UX Pro Max e Impeccable para el diseño de la app"
+- **L2** Decisions confirmed by the user: Tauri v2; personal/small-team tool; macOS first.
+- **L3** Direction confirmed by the user: build the lock-chamber direction (nautical chart world, magenta reserved for the live channel). Seed `seed:393e95fc38d4134d`.
+- **L4** `ssh_key::PrivateKey::from_ppk(text, passphrase)` confirmed available with the `ppk` feature, and `to_openssh` / `fingerprint` complete the conversion path. No external binary needed.
+- **L5** Corrected during implementation: `ssh-key`'s key algorithms are opt-in features. The first build parsed PPK containers but failed with "unsupported algorithm: ssh-ed25519". Enabled `ed25519`, `rsa`, `p256` and `dsa`. Encrypted fixtures use the passphrase `123` (public in the upstream crate's tests), not the passphrase used by its OpenSSH fixtures.
+- **L6** Corrected during implementation: `Vault::create`, `unlock` and `lock` called `status()` while still holding the session mutex, deadlocking on the first unlock. Caught by the test suite hanging; fixed by dropping the guard before reading status. This would have frozen the app on first use.
+- **L7** Scope narrowed honestly: classic PEM/PKCS#1 keys are refused with an explicit message instead of half-parsed, so S3 says OpenSSH rather than PEM. Windows/Linux remain designed-for but unverified. Local port forwarding and MCP are deferred; the socket plus a copyable command already serves any agent.
+- **L8** Visual defects found by rendering, not by reading code: the closed chamber drew as an X instead of two mitre gates; the magenta focus ring read as an error state and was moved to neutral ink; the socket path forced a two-line caption; the command block broke mid-token. All four fixed and re-rendered.

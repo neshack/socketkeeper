@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "world": "nautical-chart-lock-chamber",
+  "seed": "seed:393e95fc38d4134d",
+  "tokens": {
+    "color": {
+      "paper": { "value": "#eff1ec", "role": "ground" },
+      "paperRaised": { "value": "#f8f9f5", "role": "surface" },
+      "paperSunk": { "value": "#e6e8e0", "role": "inset" },
+      "ink": { "value": "#141817", "role": "primary-text" },
+      "ink2": { "value": "#4a5450", "role": "secondary-text" },
+      "ink3": { "value": "#6c766f", "role": "tertiary-text", "contrastOn": "paper", "ratio": 4.6 },
+      "rule": { "value": "#d5dad2", "role": "hairline" },
+      "ruleStrong": { "value": "#a8b1a9", "role": "control-border" },
+      "channel": { "value": "#c4125b", "role": "live-channel-only" },
+      "channelStrong": { "value": "#9c0d48", "role": "channel-text", "contrastOn": "paper", "ratio": 5.3 },
+      "channelWash": { "value": "#f7e2eb", "role": "channel-fill" },
+      "shoal": { "value": "#155f6e", "role": "forwarded-surfaces" },
+      "danger": { "value": "#96231a", "role": "failure" },
+      "warn": { "value": "#7d5409", "role": "degraded" }
+    },
+    "typography": {
+      "sans": "Archivo Variable",
+      "mono": "JetBrains Mono Variable",
+      "scale": {
+        "display": 27,
+        "title": 24,
+        "dialog": 19,
+        "body": 15,
+        "label": 13.5,
+        "secondary": 12.5,
+        "data": 12,
+        "micro": 11.5
+      },
+      "lineHeight": { "body": 1.5, "code": 1.65 },
+      "rule": "mono only for data and measurement"
+    },
+    "space": {
+      "base": 4,
+      "rail": 304,
+      "titlebar": 46,
+      "panelGap": 28,
+      "sectionGap": 22,
+      "contentPad": [26, 32, 48]
+    },
+    "radius": { "control": 3, "dialog": 4, "pill": 999 },
+    "shadow": {
+      "dialog": "0 14px 34px rgba(20, 24, 23, 0.18)"
+    },
+    "motion": {
+      "chamber": "260ms cubic-bezier(0.16, 1, 0.3, 1)",
+      "dialog": "180ms cubic-bezier(0.16, 1, 0.3, 1)",
+      "color": "140ms ease",
+      "reducedMotion": "collapse to 0.001ms"
+    }
+  },
+  "signature": {
+    "name": "lock chamber",
+    "component": "src/components/LockChamber.tsx",
+    "states": ["closed", "opening", "open", "stale", "failed"]
+  }
+}
