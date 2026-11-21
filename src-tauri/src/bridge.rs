@@ -1,0 +1,436 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use zeroize::Zeroizing;
+
+use crate::error::AppError;
+use crate::model::{now_millis, AuthRef, BridgeSnapshot, Profile};
+
+const SOCKET_WAIT: Duration = Duration::from_secs(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+struct RunningBridge {
+    child: Child,
+    workdir: PathBuf,
+    socket: PathBuf,
+    destination: String,
+    port: u16,
+    opened_at: i64,
+}
+
+/// Owns the OpenSSH master processes. One master per profile, each with its own
+/// socket, and closing the master is what revokes the agent's access.
+pub struct BridgeManager {
+    ssh: PathBuf,
+    root: PathBuf,
+    running: Mutex<HashMap<String, RunningBridge>>,
+}
+
+impl BridgeManager {
+    pub fn new(root: PathBuf) -> Self {
+        Self::with_ssh(root, PathBuf::from("ssh"))
+    }
+
+    pub fn with_ssh(root: PathBuf, ssh: PathBuf) -> Self {
+        Self {
+            ssh,
+            root,
+            running: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn snapshot(&self, profile: &Profile) -> BridgeSnapshot {
+        let guard = match self.running.lock() {
+            Ok(g) => g,
+            Err(_) => return BridgeSnapshot::failed(&profile.id, "bridge state is unavailable"),
+        };
+        let running = guard.get(&profile.id);
+        self.snapshot_from(profile, running)
+    }
+
+    fn snapshot_from(&self, profile: &Profile, running: Option<&RunningBridge>) -> BridgeSnapshot {
+        match running {
+            None => BridgeSnapshot::closed(&profile.id),
+            Some(rb) => {
+                let healthy = rb.socket.exists() && self.check_master(&rb);
+                BridgeSnapshot {
+                    profile_id: profile.id.clone(),
+                    phase: if healthy { "open" } else { "stale" }.into(),
+                    socket_path: Some(rb.socket.display().to_string()),
+                    agent_command: healthy.then(|| self.agent_command(rb)),
+                    detail: (!healthy).then(|| {
+                        "the socket is gone or the master stopped answering".to_string()
+                    }),
+                    opened_at: Some(rb.opened_at),
+                }
+            }
+        }
+    }
+
+    pub fn open(
+        &self,
+        profile: &Profile,
+        key_pem: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<BridgeSnapshot, AppError> {
+        let mut guard = self
+            .running
+            .lock()
+            .map_err(|_| AppError::Bridge("bridge state is unavailable".into()))?;
+
+        if let Some(existing) = guard.get(&profile.id) {
+            if existing.socket.exists() && self.check_master(existing) {
+                return Ok(self.snapshot_from(profile, Some(existing)));
+            }
+        }
+        if let Some(mut stale) = guard.remove(&profile.id) {
+            stop_child(&mut stale);
+            let _ = fs::remove_dir_all(&stale.workdir);
+        }
+
+        let workdir = self.root.join(&profile.id);
+        let _ = fs::remove_dir_all(&workdir);
+        create_private_dir(&workdir)?;
+        let socket = workdir.join("control.sock");
+        let destination = format!("{}@{}", profile.user, profile.host);
+
+        let mut command = Command::new(&self.ssh);
+        command
+            .arg("-M")
+            .arg("-S")
+            .arg(&socket)
+            .arg("-o")
+            .arg("ControlPersist=no")
+            .arg("-o")
+            .arg("StrictHostKeyChecking=accept-new")
+            .arg("-o")
+            .arg("ConnectTimeout=15")
+            .arg("-o")
+            .arg("LogLevel=ERROR")
+            .arg("-p")
+            .arg(profile.port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+
+        let mut secret_files: Vec<PathBuf> = Vec::new();
+
+        match &profile.auth {
+            AuthRef::Key { .. } => {
+                let pem = key_pem.ok_or_else(|| {
+                    AppError::Bridge("this profile's key is missing from the vault".into())
+                })?;
+                let key_path = workdir.join("identity");
+                write_private_file(&key_path, pem.as_bytes())?;
+                secret_files.push(key_path.clone());
+                command
+                    .arg("-i")
+                    .arg(&key_path)
+                    .arg("-o")
+                    .arg("IdentitiesOnly=yes")
+                    .arg("-o")
+                    .arg("BatchMode=yes");
+            }
+            AuthRef::Agent => {
+                command.arg("-o").arg("BatchMode=yes");
+            }
+            AuthRef::Password => {
+                let password = password.ok_or_else(|| {
+                    AppError::Bridge("this profile's password is missing from the vault".into())
+                })?;
+                let askpass = workdir.join("askpass.sh");
+                write_private_file(&askpass, askpass_script(password).as_bytes())?;
+                secret_files.push(askpass.clone());
+                command
+                    .env("SSH_ASKPASS", &askpass)
+                    .env("SSH_ASKPASS_REQUIRE", "force");
+            }
+        }
+
+        let log_path = workdir.join("ssh.log");
+        let log = fs::File::create(&log_path)?;
+        set_private_mode(&log)?;
+        command.stderr(Stdio::from(log));
+        command.arg("-N").arg(&destination);
+
+        let child = command
+            .spawn()
+            .map_err(|e| AppError::Bridge(format!("could not start ssh: {e}")))?;
+        let mut rb = RunningBridge {
+            child,
+            workdir: workdir.clone(),
+            socket: socket.clone(),
+            destination,
+            port: profile.port,
+            opened_at: now_millis(),
+        };
+
+        match self.wait_until_ready(&mut rb, &log_path) {
+            Ok(()) => {
+                // The key material is only needed for the initial handshake.
+                for file in secret_files {
+                    let _ = fs::remove_file(file);
+                }
+                let snapshot = self.snapshot_from(profile, Some(&rb));
+                guard.insert(profile.id.clone(), rb);
+                Ok(snapshot)
+            }
+            Err(error) => {
+                stop_child(&mut rb);
+                let _ = fs::remove_dir_all(&workdir);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn close(&self, profile: &Profile) -> Result<BridgeSnapshot, AppError> {
+        let mut guard = self
+            .running
+            .lock()
+            .map_err(|_| AppError::Bridge("bridge state is unavailable".into()))?;
+        if let Some(mut rb) = guard.remove(&profile.id) {
+            self.ask_master_to_exit(&rb);
+            stop_child(&mut rb);
+            let _ = fs::remove_dir_all(&rb.workdir);
+        }
+        Ok(BridgeSnapshot::closed(&profile.id))
+    }
+
+    pub fn close_all(&self) {
+        if let Ok(mut guard) = self.running.lock() {
+            for (_, mut rb) in guard.drain() {
+                self.ask_master_to_exit(&rb);
+                stop_child(&mut rb);
+                let _ = fs::remove_dir_all(&rb.workdir);
+            }
+        }
+    }
+
+    fn wait_until_ready(&self, rb: &mut RunningBridge, log_path: &Path) -> Result<(), AppError> {
+        let deadline = Instant::now() + SOCKET_WAIT;
+        loop {
+            if let Ok(Some(status)) = rb.child.try_wait() {
+                let log = fs::read_to_string(log_path).unwrap_or_default();
+                let reason = log.trim();
+                let detail = if reason.is_empty() {
+                    format!("ssh exited with {status}")
+                } else {
+                    format!("ssh exited with {status}: {reason}")
+                };
+                return Err(AppError::Bridge(trim_detail(&detail)));
+            }
+            if rb.socket.exists() && self.check_master(rb) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(AppError::Bridge(
+                    "the server did not answer in time".into(),
+                ));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn check_master(&self, rb: &RunningBridge) -> bool {
+        self.run_control(rb, "check").is_ok()
+    }
+
+    fn ask_master_to_exit(&self, rb: &RunningBridge) {
+        let _ = self.run_control(rb, "exit");
+    }
+
+    fn run_control(&self, rb: &RunningBridge, operation: &str) -> Result<(), AppError> {
+        let output = Command::new(&self.ssh)
+            .arg("-S")
+            .arg(&rb.socket)
+            .arg("-p")
+            .arg(rb.port.to_string())
+            .arg("-o")
+            .arg("BatchMode=yes")
+            .arg("-O")
+            .arg(operation)
+            .arg(&rb.destination)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| AppError::Bridge(format!("could not query the master: {e}")))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(AppError::Bridge("the master is not answering".into()))
+        }
+    }
+
+    fn agent_command(&self, rb: &RunningBridge) -> String {
+        format!(
+            "ssh -S \"{}\" -p {} {}",
+            rb.socket.display(),
+            rb.port,
+            rb.destination
+        )
+    }
+}
+
+impl Drop for BridgeManager {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+fn stop_child(rb: &mut RunningBridge) {
+    let _ = rb.child.kill();
+    let _ = rb.child.wait();
+}
+
+fn trim_detail(text: &str) -> String {
+    let single_line = text.replace('\n', " ");
+    let trimmed = single_line.trim();
+    if trimmed.len() > 240 {
+        format!("{}...", &trimmed[..237])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn askpass_script(password: &str) -> Zeroizing<String> {
+    // Shell single-quote escaping: close the quote, emit an escaped quote, reopen.
+    let escaped = password.replace('\'', "'\\''");
+    Zeroizing::new(format!("#!/bin/sh\nprintf '%s\\n' '{escaped}'\n"))
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), AppError> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn set_private_mode(file: &fs::File) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    use std::io::Write;
+    let mut file = fs::File::create(path)?;
+    set_private_mode(&file)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn stub_ssh(dir: &Path) -> PathBuf {
+        let path = dir.join("ssh-stub");
+        let script = r#"#!/bin/sh
+sock=""
+op=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) sock="$2"; shift 2 ;;
+    -O) op="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
+if [ "$op" = "check" ]; then if [ -e "$sock" ]; then exit 0; else exit 255; fi; fi
+if [ -n "$sock" ]; then : > "$sock"; sleep 30; fi
+exit 0
+"#;
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn sample_profile() -> Profile {
+        Profile {
+            id: "profile-1".into(),
+            label: "roadmap".into(),
+            host: "staging.example.edu".into(),
+            port: 3232,
+            user: "deploy".into(),
+            auth: AuthRef::Key {
+                key_id: "key-1".into(),
+            },
+            created_at: 0,
+            last_opened_at: None,
+        }
+    }
+
+    const PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-material\n-----END OPENSSH PRIVATE KEY-----\n";
+
+    #[test]
+    fn open_creates_a_socket_and_an_agent_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let snapshot = manager.open(&sample_profile(), Some(PEM), None).unwrap();
+        assert_eq!(snapshot.phase, "open");
+        let socket = snapshot.socket_path.unwrap();
+        assert!(Path::new(&socket).exists());
+        let command = snapshot.agent_command.unwrap();
+        assert!(command.contains("-S"));
+        assert!(command.contains("-p 3232"));
+        assert!(command.contains("deploy@staging.example.edu"));
+    }
+
+    #[test]
+    fn closing_removes_the_socket_and_the_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let profile = sample_profile();
+        let snapshot = manager.open(&profile, Some(PEM), None).unwrap();
+        let socket = snapshot.socket_path.unwrap();
+        let closed = manager.close(&profile).unwrap();
+        assert_eq!(closed.phase, "closed");
+        assert!(!Path::new(&socket).exists());
+        assert!(!dir.path().join("bridges").join("profile-1").exists());
+    }
+
+    #[test]
+    fn opening_twice_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let profile = sample_profile();
+        let first = manager.open(&profile, Some(PEM), None).unwrap();
+        let second = manager.open(&profile, Some(PEM), None).unwrap();
+        assert_eq!(first.socket_path, second.socket_path);
+    }
+
+    #[test]
+    fn the_private_key_does_not_survive_a_successful_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let profile = sample_profile();
+        manager.open(&profile, Some(PEM), None).unwrap();
+        let identity = dir.path().join("bridges").join("profile-1").join("identity");
+        assert!(!identity.exists(), "identity file should be removed after handshake");
+    }
+
+    #[test]
+    fn a_bridge_without_its_key_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        let error = manager.open(&sample_profile(), None, None).unwrap_err();
+        assert!(error.to_string().contains("key is missing"));
+    }
+
+    #[test]
+    fn unknown_profile_reports_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::with_ssh(dir.path().join("bridges"), stub_ssh(dir.path()));
+        assert_eq!(manager.snapshot(&sample_profile()).phase, "closed");
+    }
+}

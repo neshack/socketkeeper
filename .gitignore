@@ -1,0 +1,9 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+.DS_Store
+*.log
+.impeccable/review/
+.impeccable/mocks/
+.impeccable/roll.txt

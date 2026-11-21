@@ -1,0 +1,65 @@
+# Socketkeeper
+
+A macOS desktop app that turns an authenticated SSH session into a named, revocable socket an
+agent can use — without the agent ever holding a password, a private key, or a passphrase.
+
+## The idea
+
+Most ways of giving an agent access to a server hand over a secret: a key file in the repo, a
+password in `.env`, a proxy that must be trusted for every command. Socketkeeper gives the agent a
+door instead.
+
+You connect once. The app opens an OpenSSH ControlMaster, keeps the socket, and hands you one line:
+
+```
+ssh -S "/Users/you/Library/Application Support/com.socketkeeper.app/bridges/<id>/control.sock" -p 3232 deploy@host
+```
+
+That line carries no secret. Closing the bridge exits the master, deletes the socket, and that
+line stops working for anyone who kept a copy.
+
+## Keys
+
+PuTTY `.ppk` files (v2 and v3, encrypted or not) are converted to OpenSSH inside the process using
+[`ssh-key`](https://crates.io/crates/ssh-key). No `puttygen`, no external binary, no temporary file
+outside the vault. The SHA-256 fingerprint is shown before you use the key.
+
+OpenSSH-format keys are supported too. Classic PEM/PKCS#1 is refused with a clear message rather
+than half-parsed.
+
+## The vault
+
+Profiles, keys and passwords live in one file:
+
+```
+~/Library/Application Support/com.socketkeeper.app/vault.json
+```
+
+- Master key: Argon2id, 64 MiB, t=3, p=1, 16-byte salt.
+- Contents: XChaCha20-Poly1305 with a fresh 24-byte nonce on every write, bound to
+  `socketkeeper-vault-v1` as associated data.
+- Written atomically, `0600`, in a `0700` directory.
+- Key material is zeroized on lock; the derived key never leaves the process.
+- Auto-lock after 15 minutes idle. Locking closes every bridge.
+
+Losing the master password means losing the vault. There is no recovery path, by design.
+
+## What it does not do
+
+- It does not proxy, inspect, or log the agent's commands. The app grants transport; what happens
+  over the socket is between the agent and the server.
+- It does not hide the mechanism. The socket path is the credential, and the interface says so.
+- It does not claim Windows or Linux support yet. The architecture is portable, but only macOS is
+  built and verified.
+
+## Development
+
+```bash
+npm install
+npm run tauri dev      # app with hot reload
+cargo test --manifest-path src-tauri/Cargo.toml
+npm run build          # typecheck + frontend bundle
+npm run tauri build    # .app bundle
+```
+
+Requires Rust 1.90+, Node 20+, and the system OpenSSH client.

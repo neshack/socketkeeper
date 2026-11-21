@@ -1,0 +1,67 @@
+mod bridge;
+mod commands;
+mod crypto;
+mod error;
+mod keys;
+mod model;
+mod vault;
+
+use std::sync::Arc;
+
+use tauri::Manager;
+
+use bridge::BridgeManager;
+use commands::AppState;
+use vault::Vault;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            if cfg!(debug_assertions) {
+                app.handle().plugin(
+                    tauri_plugin_log::Builder::default()
+                        .level(log::LevelFilter::Info)
+                        .build(),
+                )?;
+            }
+
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            let bridges_dir = data_dir.join("bridges");
+
+            app.manage(AppState {
+                vault: Arc::new(Vault::new(data_dir)),
+                bridges: Arc::new(BridgeManager::new(bridges_dir)),
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                // Never leave an orphaned master socket behind after the window
+                // closes: the bridge is a granted capability, and closing the app
+                // must revoke it.
+                if let Some(state) = window.try_state::<AppState>() {
+                    state.bridges.close_all();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::vault_status,
+            commands::vault_create,
+            commands::vault_unlock,
+            commands::vault_lock,
+            commands::list_profiles,
+            commands::list_keys,
+            commands::save_profile,
+            commands::delete_profile,
+            commands::import_key_from_path,
+            commands::delete_key,
+            commands::open_bridge,
+            commands::close_bridge,
+            commands::bridge_states,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Socketkeeper");
+}
