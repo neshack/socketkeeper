@@ -1,7 +1,7 @@
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
-use crate::model::{now_millis, KeyRecord};
+use crate::model::{KeyRecord, now_millis};
 
 /// Result of reading a key file: the record to store, whether a conversion
 /// happened, and the detected source format.
@@ -148,9 +148,12 @@ mod tests {
 
     #[test]
     fn supports_putty_ppk_v2() {
-        let parsed =
-            parse_key_text("legacy", include_str!("../tests/fixtures/rsa3072-v2.ppk"), None)
-                .unwrap();
+        let parsed = parse_key_text(
+            "legacy",
+            include_str!("../tests/fixtures/rsa3072-v2.ppk"),
+            None,
+        )
+        .unwrap();
         assert_eq!(parsed.source_format, "ppk");
         assert_eq!(parsed.record.algorithm, "ssh-rsa");
         assert!(parsed.record.openssh_pem.contains("OPENSSH PRIVATE KEY"));
@@ -163,8 +166,14 @@ mod tests {
         let cases: [(&str, Option<&str>); 4] = [
             (include_str!("../tests/fixtures/ed25519.ppk"), None),
             (include_str!("../tests/fixtures/rsa3072-v2.ppk"), None),
-            (include_str!("../tests/fixtures/ed25519-enc.ppk"), Some("123")),
-            (include_str!("../tests/fixtures/rsa3072-enc-v2.ppk"), Some("123")),
+            (
+                include_str!("../tests/fixtures/ed25519-enc.ppk"),
+                Some("123"),
+            ),
+            (
+                include_str!("../tests/fixtures/rsa3072-enc-v2.ppk"),
+                Some("123"),
+            ),
         ];
         for (text, pass) in cases {
             let parsed = parse_key_text("fixture", text, pass.map(str::to_string)).unwrap();
@@ -220,15 +229,24 @@ mod tests {
         let cases: [(&str, Option<&str>); 4] = [
             (include_str!("../tests/fixtures/ed25519.ppk"), None),
             (include_str!("../tests/fixtures/rsa3072-v2.ppk"), None),
-            (include_str!("../tests/fixtures/ed25519-enc.ppk"), Some("123")),
-            (include_str!("../tests/fixtures/rsa3072-enc-v2.ppk"), Some("123")),
+            (
+                include_str!("../tests/fixtures/ed25519-enc.ppk"),
+                Some("123"),
+            ),
+            (
+                include_str!("../tests/fixtures/rsa3072-enc-v2.ppk"),
+                Some("123"),
+            ),
         ];
         for (text, passphrase) in cases {
             let parsed = parse_key_text("fixture", text, passphrase.map(str::to_string)).unwrap();
             let reloaded = ssh_key::PrivateKey::from_openssh(parsed.record.openssh_pem.as_str());
             assert!(reloaded.is_ok(), "converted key did not re-parse");
             assert_eq!(
-                reloaded.unwrap().fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+                reloaded
+                    .unwrap()
+                    .fingerprint(ssh_key::HashAlg::Sha256)
+                    .to_string(),
                 parsed.record.fingerprint
             );
         }

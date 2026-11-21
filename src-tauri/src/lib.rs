@@ -30,7 +30,10 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let bridges_dir = data_dir.join("bridges");
-            let bridges = Arc::new(BridgeManager::new(bridges_dir, data_dir.join("bridges.json")));
+            let bridges = Arc::new(BridgeManager::new(
+                bridges_dir,
+                data_dir.join("bridges.json"),
+            ));
             let _ = bridges.purge_stale();
 
             app.manage(AppState {

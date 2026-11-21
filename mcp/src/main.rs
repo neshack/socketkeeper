@@ -44,10 +44,7 @@ pub struct Context {
 
 impl Context {
     pub fn new(registry_path: PathBuf, ssh: PathBuf) -> Self {
-        Self {
-            registry_path,
-            ssh,
-        }
+        Self { registry_path, ssh }
     }
 
     fn from_env() -> Self {
@@ -178,7 +175,10 @@ fn call_tool(params: &Value, context: &Context) -> Result<Value, (i64, String)> 
         .get("name")
         .and_then(Value::as_str)
         .ok_or((-32602, "missing tool name".to_string()))?;
-    let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     match name {
         "list_bridges" => Ok(content_block(list_bridges(context), false)),
@@ -208,8 +208,9 @@ fn load_registry(context: &Context) -> Result<Registry, String> {
         "No bridge is open. Open one in Socketkeeper first; this server cannot open bridges."
             .to_string()
     })?;
-    serde_json::from_slice(&raw)
-        .map_err(|_| "The bridge registry could not be read. Reopen the bridge in Socketkeeper.".to_string())
+    serde_json::from_slice(&raw).map_err(|_| {
+        "The bridge registry could not be read. Reopen the bridge in Socketkeeper.".to_string()
+    })
 }
 
 fn list_bridges(context: &Context) -> String {
@@ -265,9 +266,7 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
     let matches: Vec<&RegistryEntry> = registry
         .bridges
         .iter()
-        .filter(|bridge| {
-            bridge.profile_id == profile || bridge.label.eq_ignore_ascii_case(profile)
-        })
+        .filter(|bridge| bridge.profile_id == profile || bridge.label.eq_ignore_ascii_case(profile))
         .collect();
 
     let bridge = match matches.len() {
@@ -336,7 +335,9 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = fs::remove_dir_all(&scratch);
-                    return Err(format!("The command did not finish within {timeout} seconds."));
+                    return Err(format!(
+                        "The command did not finish within {timeout} seconds."
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
@@ -403,7 +404,8 @@ fn create_private(path: &Path) -> std::io::Result<fs::File> {
     fs::File::create(path)
 }
 
-fn read_capped(path: &Path) -> String {    use std::io::Read;
+fn read_capped(path: &Path) -> String {
+    use std::io::Read;
     let Ok(file) = fs::File::open(path) else {
         return String::new();
     };
@@ -425,8 +427,11 @@ mod tests {
         }
         let registry_path = dir.path().join("bridges.json");
         if let Some(body) = registry {
-            fs::write(&registry_path, body.replace("SOCKET", &socket.display().to_string()))
-                .unwrap();
+            fs::write(
+                &registry_path,
+                body.replace("SOCKET", &socket.display().to_string()),
+            )
+            .unwrap();
         }
         let ssh = dir.path().join("ssh-stub");
         fs::write(&ssh, "#!/bin/sh\necho \"ran: $*\"\nexit 0\n").unwrap();
@@ -454,7 +459,10 @@ mod tests {
     #[test]
     fn tools_list_exposes_only_reading_and_running() {
         let (_dir, context) = fixture(None, false);
-        let response = request(&context, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+        let response = request(
+            &context,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        );
         let names: Vec<String> = response["result"]["tools"]
             .as_array()
             .unwrap()

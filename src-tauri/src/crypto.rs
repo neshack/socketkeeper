@@ -1,7 +1,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
-    aead::{Aead, Payload},
     KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
 };
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
@@ -46,8 +46,13 @@ pub fn derive_key(
     salt: &[u8],
     params: &KdfParams,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, AppError> {
-    let kdf = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(KEY_LEN))
-        .map_err(|e| AppError::Crypto(e.to_string()))?;
+    let kdf = Params::new(
+        params.m_cost_kib,
+        params.t_cost,
+        params.p_cost,
+        Some(KEY_LEN),
+    )
+    .map_err(|e| AppError::Crypto(e.to_string()))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, kdf);
     let mut out = Zeroizing::new([0u8; KEY_LEN]);
     argon
