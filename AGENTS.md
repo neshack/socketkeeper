@@ -1,0 +1,129 @@
+# AGENTS.md — Socketkeeper
+
+Start here, then read in this order:
+
+1. `PRODUCT.md` — users, purpose, positioning, hard constraints. Product truth beats taste.
+2. `DESIGN.md` — the committed visual world, its tokens, and what it refuses.
+3. `odd/tasks/socketkeeper-v1.md` — specs `S1..S11`, the task log, and the traps already paid for.
+
+## What this is
+
+A macOS desktop app (Tauri v2 + React/TypeScript) that turns one authenticated SSH session into a
+narrow, named, instantly revocable socket an agent can use. The agent never receives a password, a
+private key, or a passphrase — it receives a socket path.
+
+A separate stdio MCP server (`mcp/`) lets an agent list and use the bridges the human already
+opened, so an agent can connect directly instead of being handed a shell command.
+
+## Load-bearing security invariants
+
+These are the product, not implementation details. Do not relax them to make a UI problem easier,
+and do not "temporarily" route a secret somewhere convenient.
+
+1. **The agent gets a door, never a key.** Nothing that reaches an agent may carry a private key, a
+   passphrase, an account password, or a vault-derived key.
+2. **The MCP cannot grant access.** `mcp/src/main.rs` exposes exactly two tools: `list_bridges` and
+   `run_command`. It never opens a bridge and never reads the vault. It reads `bridges.json`, a
+   non-secret registry the app republishes on every open and close.
+3. **Closing is revocation.** Closing a bridge must kill the master process and delete its socket,
+   so a copied command stops working.
+4. **Secrets exist on disk only for the handshake.** The identity file and the askpass helper live
+   in a `0700` directory, are `0600`, and are deleted as soon as the master is up.
+5. **A crash must not leave secrets behind.** `BridgeManager::purge_stale()` wipes the bridge root
+   at startup. Keep that behavior.
+6. **Errors never interpolate secrets.** `src-tauri/src/error.rs` is written for that. A variant that
+   formats key material would be a defect even if it compiles.
+
+If a change must touch any of the above, record it in the feature log first and say why.
+
+## Layout
+
+| Path | What lives there |
+| --- | --- |
+| `src-tauri/src/crypto.rs` | Argon2id key derivation, XChaCha20-Poly1305 seal/open, AAD binding |
+| `src-tauri/src/vault.rs` | Vault file, session mutex, store, atomic private writes |
+| `src-tauri/src/keys.rs` | PPK v2/v3 and OpenSSH import, conversion, fingerprint |
+| `src-tauri/src/bridge.rs` | OpenSSH ControlMaster lifecycle, registry publishing, workdir hygiene |
+| `src-tauri/src/commands.rs` | The IPC surface. This is the only place the frontend can reach |
+| `src-tauri/src/model.rs` | Stored types and the IPC-facing summaries |
+| `mcp/src/main.rs` | Stdio MCP server: JSON-RPC, two tools, no vault access |
+| `src/components/LockChamber.tsx` | The signature move: a bridge drawn as a lock chamber in plan |
+| `src/styles.css` | Every design token. No CSS framework, on purpose |
+| `src/lib/mock.ts` | Dev-only transport mock so the UI renders without Rust |
+| `src-tauri/tests/fixtures/` | Throwaway keys. Read that folder's README before trusting them |
+
+## Commands
+
+```bash
+npm install
+npm run tauri dev            # app with hot reload
+npm run build                # tsc -b + vite build
+npm run tauri build          # .app and .dmg (see traps below)
+
+cargo test --manifest-path src-tauri/Cargo.toml    # 26 tests
+cargo test --manifest-path mcp/Cargo.toml          # 12 tests
+npm run mcp:build            # release MCP binary
+```
+
+Design iteration without a Rust build: `npm run dev`, then open
+`http://localhost:5173/?mock=1`. States: `?mock=absent` (create vault), `?mock=empty` (no profiles),
+`?mock=stale` (a bridge whose master died). The mock replaces only the transport, never the UI tree.
+
+Headless screenshots at the shipping size:
+
+```bash
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --headless=new --disable-gpu --hide-scrollbars --window-size=1180,780 \
+  --force-device-scale-factor=2 --virtual-time-budget=2500 \
+  --screenshot=.impeccable/review/desktop.png "http://localhost:5173/?mock=1"
+```
+
+## Conventions
+
+- Technical artifacts in English: code, identifiers, comments, UI copy, commit messages.
+- Conventional Commits. No `Co-Authored-By`, no AI attribution.
+- One commit per reviewable work unit; tests and docs travel with the behavior.
+- Test-first when a deterministic test exists and the expected outcome is clear.
+- Rust: `cargo fmt` before committing. No `unwrap()` in command paths — return `AppError`.
+- No CSS framework. Tokens live in `src/styles.css`; adding a utility-class dependency would undo
+  the world committed in `DESIGN.md`.
+- Magenta (`--channel`) is semantic: it means the channel is live. It is never chrome, never a focus
+  ring, never a decorative accent.
+
+## Current state
+
+**Done and verified:** vault (create/unlock/lock, Argon2id + XChaCha20-Poly1305), PPK v2/v3 import
+including encrypted keys, profile store, ControlMaster bridge lifecycle with revocation, the full
+UI in the lock-chamber direction, and the MCP server. Both suites green, `.app` and `.dmg` bundle.
+
+**Pending:**
+
+- The independent security verification of the core was still running when this handoff was written.
+  Check whether a verdict exists before assuming the crypto and key handling are reviewed.
+- Windows and Linux are designed-for but never built. On Windows the delicate part is ControlMaster
+  over the system OpenSSH.
+- Local port forwarding for exploring a web app over an existing session. Deferred, not designed.
+- Classic PEM/PKCS#1 keys are refused with an explicit message rather than parsed. Supporting them
+  means a PKCS#8 path through `ssh-key`.
+
+## Traps already paid for
+
+- **`ssh-key` key algorithms are opt-in features.** Without `ed25519`, `rsa`, `p256`, `dsa` you get
+  `unsupported algorithm: ssh-ed25519` while parsing a perfectly valid PPK. The PPK container parses
+  fine; only the key material fails.
+- **Never call a method that re-locks the mutex while holding its guard.** `Vault::create`,
+  `unlock` and `lock` each deadlocked the whole app by calling `status()` before dropping the guard.
+  Drop the guard first, or read the state inline.
+- **`react`'s `key` prop is reserved.** A component prop named `key` silently becomes React's key and
+  TypeScript reports a bizarre `bigint & KeySummary` intersection error.
+- **Tauri v2 maps camelCase JS arguments to snake_case Rust parameters.** `invoke("f", { profileId })`
+  reaches `profile_id`.
+- **A stale `.dmg` breaks the next bundle** with `hdiutil: convert failed - Archivo existente`.
+  Remove `src-tauri/target/release/bundle/dmg/*.dmg` and the `rw.*.dmg` intermediates first.
+- **The test fixtures are real keys from a public corpus.** The encrypted ones use the passphrase
+  `123`. Never treat them as anything but test data.
+
+## Before you claim something works
+
+Run the commands and paste the observed result. The two suites are the only thing standing between
+this app and a leaked key; a green typecheck says nothing about cryptography.
