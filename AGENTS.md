@@ -108,6 +108,15 @@ UI in the lock-chamber direction, and the MCP server. Both suites green, `.app` 
 
 ## Traps already paid for
 
+- **`rename_all` on an enum renames the variants, not the variant fields.** `AuthRef` sends
+  `{ kind: "key", keyId }` from the UI while serde demanded `key_id`, so every save of a key
+  profile failed with `missing field 'key_id'`. Nothing caught it because the Rust suites build
+  `ProfileInput` values directly and never cross the IPC edge. Use `rename_all_fields` and keep
+  the model test that deserializes the payload the UI actually sends.
+- **The stored password is three-state.** `password: null` keeps whatever the vault holds, a value
+  replaces it, and `clearPassword: true` removes it. An empty string must never mean "clear": the
+  dialog starts blank, so that would silently wipe the secret. The UI only ever learns
+  `hasPassword`, never the value.
 - **The control socket has a hard path limit.** macOS rejects AF_UNIX paths of 104 bytes or more,
   so the socket lives under the system temp dir with a 16-char id, never under the app data
   directory with a full UUID (that combination measured 117 bytes and failed every bridge). If you

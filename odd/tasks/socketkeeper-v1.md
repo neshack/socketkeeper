@@ -34,8 +34,8 @@ Acceptance checks: S3 verified by unit tests over real PPK v2/v3 fixtures (plain
 - T10 publish a non-secret bridge registry from the app — S11 — inline — ✅ `bridges.json` rewritten on open, close and close-all; test asserts it lists a live bridge and never carries key material.
 - T11 stdio MCP server — S9, S10 — inline — ✅ 12 tests: initialize, tools/list without any granting tool, notifications, unknown method, closed bridge refusal, unknown profile refusal, real execution path.
 - T12 MCP docs and wiring — S9 — inline — ✅ README config snippet, `mcp:build` script, PRODUCT.md updated.
-- T13 fix the `AuthRef` IPC contract — S6, S12 — inline — pending: `rename_all` renames variants, not variant fields, so a key profile could never be saved through IPC.
-- T14 store a password beside a stored key — S12 — inline — pending: password survives a key profile, is used only when ssh asks for it, and never crosses IPC back.
+- T13 fix the `AuthRef` IPC contract — S6, S12 — inline — ✅ `rename_all_fields` on the enum plus a model test that deserializes the exact UI payload; RED observed as `missing field 'key_id'`. Evidence: `5553c0c`.
+- T14 store a password beside a stored key — S12 — inline — ✅ three-state password in `ProfileInput`, `hasPassword` only in `ProfileView`, askpass written for key profiles that carry one, `BatchMode` dropped there. 40 tests; RED observed in the bridge test for the prompt path. Evidence: `5553c0c`.
 
 ## Log
 
