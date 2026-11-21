@@ -30,6 +30,7 @@ export function ProfileDialog({
     profile?.auth.kind === "key" ? profile.auth.keyId : (keys[0]?.id ?? ""),
   );
   const [password, setPassword] = useState("");
+  const [clearPassword, setClearPassword] = useState(false);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -42,11 +43,14 @@ export function ProfileDialog({
   const portNumber = Number(port);
   const portValid = Number.isInteger(portNumber) && portNumber > 0 && portNumber < 65536;
   const needsKey = kind === "key" && keys.length === 0;
+  const keepsStoredPassword = Boolean(profile?.hasPassword) && !clearPassword;
+  const needsPassword = kind === "password" && !password && !keepsStoredPassword;
   const canSave =
     host.trim().length > 0 &&
     user.trim().length > 0 &&
     portValid &&
     !needsKey &&
+    !needsPassword &&
     !(kind === "key" && !keyId) &&
     !busy;
 
@@ -66,7 +70,10 @@ export function ProfileDialog({
       port: portNumber,
       user: user.trim(),
       auth,
-      password: kind === "password" && password ? password : null,
+      // A blank field means "keep whatever the vault holds": the stored secret
+      // never travels back to the UI, so there is nothing to prefill.
+      password: password || null,
+      clearPassword: kind === "agent" ? false : clearPassword,
     });
   }
 
@@ -192,22 +199,55 @@ export function ProfileDialog({
             </div>
           )}
 
-          {kind === "password" && (
+          {kind !== "agent" && (
             <div className="field">
-              <label htmlFor="p-password">Password</label>
+              <label htmlFor="p-password">
+                {kind === "password" ? "Password" : "Server password (optional)"}
+              </label>
               <input
                 id="p-password"
                 className="input"
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                disabled={clearPassword}
                 autoComplete="new-password"
-                placeholder={profile ? "Leave blank to keep the stored one" : ""}
+                placeholder={
+                  profile?.hasPassword && !clearPassword ? "Leave blank to keep the stored one" : ""
+                }
               />
               <span className="hint">
-                Stored sealed in the vault and handed to ssh through a temporary helper that is
-                deleted right after the handshake.
+                {kind === "password"
+                  ? "Stored sealed in the vault and handed to ssh through a temporary helper that is deleted right after the handshake."
+                  : "Used only if the server asks for a password after the key. Stored sealed in the vault, deleted from disk right after the handshake, and never handed to the agent."}
               </span>
+              {profile?.hasPassword && (
+                <span className="hint">
+                  {clearPassword ? (
+                    <>
+                      The stored password will be removed when you save.{" "}
+                      <button
+                        type="button"
+                        className="link"
+                        onClick={() => setClearPassword(false)}
+                      >
+                        Keep it
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      A password is stored.{" "}
+                      <button
+                        type="button"
+                        className="link"
+                        onClick={() => setClearPassword(true)}
+                      >
+                        Clear it
+                      </button>
+                    </>
+                  )}
+                </span>
+              )}
             </div>
           )}
 

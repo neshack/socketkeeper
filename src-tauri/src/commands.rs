@@ -7,9 +7,10 @@ use crate::bridge::BridgeManager;
 use crate::error::AppError;
 use crate::keys;
 use crate::model::{
-    now_millis, AuthRef, BridgeSnapshot, ImportedKey, KeySummary, Profile, ProfileInput, VaultStatus,
+    AuthRef, BridgeSnapshot, ImportedKey, KeySummary, Profile, ProfileInput, ProfileView,
+    VaultStatus, now_millis,
 };
-use crate::vault::Vault;
+use crate::vault::{Store, Vault};
 
 pub struct AppState {
     pub vault: Arc<Vault>,
@@ -38,8 +39,14 @@ pub fn vault_lock(state: State<'_, AppState>) -> Result<VaultStatus, AppError> {
 }
 
 #[tauri::command]
-pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<Profile>, AppError> {
-    state.vault.with_store(|store| Ok(store.profiles.clone()))
+pub fn list_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileView>, AppError> {
+    state.vault.with_store(|store| {
+        Ok(store
+            .profiles
+            .iter()
+            .map(|profile| ProfileView::new(profile, store.passwords.contains_key(&profile.id)))
+            .collect())
+    })
 }
 
 #[tauri::command]
@@ -53,6 +60,22 @@ pub fn list_keys(state: State<'_, AppState>) -> Result<Vec<KeySummary>, AppError
 pub fn save_profile(
     state: State<'_, AppState>,
     input: ProfileInput,
+) -> Result<ProfileView, AppError> {
+    state.vault.with_store_mut(|store| {
+        let profile = apply_profile_input(store, input)?;
+        Ok(ProfileView::new(
+            &profile,
+            store.passwords.contains_key(&profile.id),
+        ))
+    })
+}
+
+/// The whole save path as a pure store mutation, so its rules can be tested
+/// without a Tauri runtime. Everything that can fail is checked before any
+/// mutation: a rejected save must not leave a half-written profile behind.
+pub(crate) fn apply_profile_input(
+    store: &mut Store,
+    input: ProfileInput,
 ) -> Result<Profile, AppError> {
     let host = input.host.trim().to_string();
     let user = input.user.trim().to_string();
@@ -63,7 +86,11 @@ pub fn save_profile(
     if input.port == 0 {
         return Err(AppError::Store("port must be between 1 and 65535".into()));
     }
-    let label = if label.is_empty() { host.clone() } else { label };
+    let label = if label.is_empty() {
+        host.clone()
+    } else {
+        label
+    };
 
     // The host and user are pasted into an agent command and into a directory
     // name, so they get a strict charset instead of shell quoting alone.
@@ -84,7 +111,7 @@ pub fn save_profile(
         ));
     }
 
-    state.vault.with_store_mut(|store| {
+    {
         if let AuthRef::Key { key_id } = &input.auth {
             if !store.keys.iter().any(|k| &k.id == key_id) {
                 return Err(AppError::KeyNotFound);
@@ -96,28 +123,32 @@ pub fn save_profile(
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        // Validate everything that can fail before touching the store, so a
-        // rejected save never leaves a half-written profile in memory.
-        if matches!(input.auth, AuthRef::Password) {
-            let provided = input
-                .password
-                .as_deref()
-                .map(|value| !value.is_empty())
-                .unwrap_or(false);
-            let already_stored = store.passwords.contains_key(&id);
-            if !provided && !already_stored {
-                return Err(AppError::Store(
-                    "this profile needs a password to connect".into(),
-                ));
-            }
+        // The password belongs to the profile, not to one auth kind: a key
+        // profile may carry one for servers that ask for it after publickey.
+        // Three states, so the UI never sends a stored secret back: a value
+        // stores it, an explicit clear removes it, an omitted field keeps it.
+        let password_after = if input.clear_password || matches!(input.auth, AuthRef::Agent) {
+            None
+        } else if let Some(value) = input.password.as_deref().filter(|value| !value.is_empty()) {
+            Some(value.to_string())
+        } else {
+            store.passwords.get(&id).cloned()
+        };
+
+        if matches!(input.auth, AuthRef::Password) && password_after.is_none() {
+            return Err(AppError::Store(
+                "this profile needs a password to connect".into(),
+            ));
         }
 
-        if let Some(password) = input.password.as_deref() {
-            if matches!(input.auth, AuthRef::Password) && !password.is_empty() {
-                store.passwords.insert(id.clone(), password.to_string());
+        // Validation is over: from here on the store may be mutated.
+        match password_after {
+            Some(password) => {
+                store.passwords.insert(id.clone(), password);
             }
-        } else if !matches!(input.auth, AuthRef::Password) {
-            store.passwords.remove(&id);
+            None => {
+                store.passwords.remove(&id);
+            }
         }
 
         let profile = Profile {
@@ -145,7 +176,7 @@ pub fn save_profile(
                 Ok(profile)
             }
         }
-    })
+    }
 }
 
 #[tauri::command]
@@ -214,6 +245,10 @@ pub fn open_bridge(
             .find(|p| p.id == profile_id)
             .cloned()
             .ok_or(AppError::ProfileNotFound)?;
+        let stored_password = store
+            .passwords
+            .get(&profile_id)
+            .map(|password| Zeroizing::new(password.clone()));
         let (pem, password) = match &profile.auth {
             AuthRef::Key { key_id } => {
                 let key = store
@@ -221,12 +256,14 @@ pub fn open_bridge(
                     .iter()
                     .find(|k| &k.id == key_id)
                     .ok_or(AppError::KeyNotFound)?;
-                (Some(Zeroizing::new(key.openssh_pem.clone())), None)
+                // The stored password travels with a key profile on purpose:
+                // it only answers a prompt the server raises after publickey.
+                (
+                    Some(Zeroizing::new(key.openssh_pem.clone())),
+                    stored_password,
+                )
             }
-            AuthRef::Password => (
-                None,
-                store.passwords.get(&profile_id).map(|p| Zeroizing::new(p.clone())),
-            ),
+            AuthRef::Password => (None, stored_password),
             AuthRef::Agent => (None, None),
         };
         Ok((profile, pem, password))
@@ -272,4 +309,111 @@ pub fn bridge_states(state: State<'_, AppState>) -> Result<Vec<BridgeSnapshot>, 
         .iter()
         .map(|profile| state.bridges.snapshot(profile))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::KeyRecord;
+
+    fn store_with_key() -> Store {
+        let mut store = Store::default();
+        store.keys.push(KeyRecord {
+            id: "k1".into(),
+            label: "roadmap2_deploy".into(),
+            algorithm: "ssh-rsa".into(),
+            fingerprint: "SHA256:fixture".into(),
+            source: "ppk".into(),
+            openssh_pem: "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+            created_at: 1,
+        });
+        store
+    }
+
+    fn key_profile(password: Option<&str>) -> ProfileInput {
+        ProfileInput {
+            id: Some("p1".into()),
+            label: "Roadmap".into(),
+            host: "192.0.2.10".into(),
+            port: 3232,
+            user: "deploy".into(),
+            auth: AuthRef::Key {
+                key_id: "k1".into(),
+            },
+            password: password.map(str::to_string),
+            clear_password: false,
+        }
+    }
+
+    fn stored(store: &Store) -> Option<&str> {
+        store.passwords.get("p1").map(String::as_str)
+    }
+
+    #[test]
+    fn a_key_profile_stores_the_password_it_was_given() {
+        let mut store = store_with_key();
+        apply_profile_input(&mut store, key_profile(Some("correct horse"))).unwrap();
+        assert_eq!(stored(&store), Some("correct horse"));
+    }
+
+    #[test]
+    fn saving_a_key_profile_again_keeps_the_stored_password() {
+        let mut store = store_with_key();
+        apply_profile_input(&mut store, key_profile(Some("correct horse"))).unwrap();
+        apply_profile_input(&mut store, key_profile(None)).unwrap();
+        assert_eq!(stored(&store), Some("correct horse"));
+    }
+
+    #[test]
+    fn an_explicit_clear_removes_the_password() {
+        let mut store = store_with_key();
+        apply_profile_input(&mut store, key_profile(Some("correct horse"))).unwrap();
+        let mut input = key_profile(None);
+        input.clear_password = true;
+        apply_profile_input(&mut store, input).unwrap();
+        assert_eq!(stored(&store), None);
+    }
+
+    #[test]
+    fn switching_to_agent_drops_the_password() {
+        let mut store = store_with_key();
+        apply_profile_input(&mut store, key_profile(Some("correct horse"))).unwrap();
+        let mut input = key_profile(None);
+        input.auth = AuthRef::Agent;
+        apply_profile_input(&mut store, input).unwrap();
+        assert_eq!(stored(&store), None);
+    }
+
+    #[test]
+    fn a_password_profile_still_needs_one() {
+        let mut store = store_with_key();
+        let mut input = key_profile(None);
+        input.auth = AuthRef::Password;
+        assert!(apply_profile_input(&mut store, input).is_err());
+        assert_eq!(store.profiles.len(), 0);
+    }
+
+    #[test]
+    fn a_password_profile_reuses_the_stored_password() {
+        let mut store = store_with_key();
+        apply_profile_input(&mut store, key_profile(Some("correct horse"))).unwrap();
+        let mut input = key_profile(None);
+        input.auth = AuthRef::Password;
+        apply_profile_input(&mut store, input).unwrap();
+        assert_eq!(stored(&store), Some("correct horse"));
+        assert!(matches!(store.profiles[0].auth, AuthRef::Password));
+    }
+
+    #[test]
+    fn a_rejected_save_leaves_the_store_untouched() {
+        let mut store = store_with_key();
+        apply_profile_input(&mut store, key_profile(Some("correct horse"))).unwrap();
+        let mut input = key_profile(Some("other"));
+        input.auth = AuthRef::Key {
+            key_id: "gone".into(),
+        };
+        assert!(apply_profile_input(&mut store, input).is_err());
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(stored(&store), Some("correct horse"));
+    }
 }

@@ -16,11 +16,47 @@ pub struct Profile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AuthRef {
     Key { key_id: String },
     Password,
     Agent,
+}
+
+/// What the UI receives about a profile. The password itself never crosses the
+/// IPC boundary; only the fact that one is stored does.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileView {
+    pub id: String,
+    pub label: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: AuthRef,
+    pub created_at: i64,
+    pub last_opened_at: Option<i64>,
+    pub has_password: bool,
+}
+
+impl ProfileView {
+    pub fn new(profile: &Profile, has_password: bool) -> Self {
+        Self {
+            id: profile.id.clone(),
+            label: profile.label.clone(),
+            host: profile.host.clone(),
+            port: profile.port,
+            user: profile.user.clone(),
+            auth: profile.auth.clone(),
+            created_at: profile.created_at,
+            last_opened_at: profile.last_opened_at,
+            has_password,
+        }
+    }
 }
 
 /// A key as persisted inside the encrypted vault. `openssh_pem` is secret and
@@ -117,7 +153,11 @@ pub struct ProfileInput {
     pub port: u16,
     pub user: String,
     pub auth: AuthRef,
+    /// Three states: a value stores it, an explicit `clear_password` removes
+    /// it, and an omitted field keeps whatever the vault already holds.
     pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,4 +174,52 @@ pub fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The exact shape the UI sends over IPC. This is the one place the two
+    /// sides of the boundary are checked against each other: the Rust suites
+    /// build `ProfileInput` values directly, so nothing else would catch a
+    /// field name serde renames on one side only.
+    #[test]
+    fn profile_input_accepts_the_camel_case_key_reference() {
+        let payload = r#"{
+            "id": null,
+            "label": "CEDIM Roadmap2 Server 1",
+            "host": "192.0.2.10",
+            "port": 3232,
+            "user": "deploy",
+            "auth": { "kind": "key", "keyId": "6f1c" },
+            "password": null
+        }"#;
+        let input: ProfileInput =
+            serde_json::from_str(payload).expect("the UI payload must deserialize");
+        match input.auth {
+            AuthRef::Key { key_id } => assert_eq!(key_id, "6f1c"),
+            other => panic!("expected a key reference, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn profile_input_accepts_the_payload_of_every_auth_kind() {
+        for (auth, expected) in [
+            (r#"{"kind":"password"}"#, "password"),
+            (r#"{"kind":"agent"}"#, "agent"),
+        ] {
+            let payload = format!(
+                r#"{{"id":"p1","label":"L","host":"h","port":22,"user":"u","auth":{auth}}}"#
+            );
+            let input: ProfileInput =
+                serde_json::from_str(&payload).expect("the UI payload must deserialize");
+            let actual = match input.auth {
+                AuthRef::Key { .. } => "key",
+                AuthRef::Password => "password",
+                AuthRef::Agent => "agent",
+            };
+            assert_eq!(actual, expected);
+        }
+    }
 }

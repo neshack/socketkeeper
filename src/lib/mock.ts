@@ -44,6 +44,7 @@ const profiles: Profile[] = [
     auth: { kind: "key", keyId: "key-cedim" },
     createdAt: now - 86_400_000 * 9,
     lastOpenedAt: now - 1000 * 60 * 24,
+    hasPassword: true,
   },
   {
     id: "p-billing",
@@ -54,6 +55,7 @@ const profiles: Profile[] = [
     auth: { kind: "agent" },
     createdAt: now - 86_400_000 * 30,
     lastOpenedAt: now - 86_400_000 * 3,
+    hasPassword: false,
   },
   {
     id: "p-archive",
@@ -64,6 +66,7 @@ const profiles: Profile[] = [
     auth: { kind: "password" },
     createdAt: now - 86_400_000 * 60,
     lastOpenedAt: null,
+    hasPassword: true,
   },
 ];
 
@@ -151,6 +154,10 @@ export const mockApi = {
 
   saveProfile: async (input: ProfileInput): Promise<Profile> => {
     const id = input.id ?? `p-${Math.random().toString(36).slice(2, 8)}`;
+    const existing = profiles.find((candidate) => candidate.id === id);
+    const hasPassword = input.clearPassword
+      ? false
+      : Boolean(input.password) || Boolean(existing?.hasPassword);
     const profile: Profile = {
       id,
       label: input.label || input.host,
@@ -158,11 +165,12 @@ export const mockApi = {
       port: input.port,
       user: input.user,
       auth: input.auth,
-      createdAt: now,
-      lastOpenedAt: null,
+      createdAt: existing?.createdAt ?? now,
+      lastOpenedAt: existing?.lastOpenedAt ?? null,
+      hasPassword,
     };
     const index = profiles.findIndex((candidate) => candidate.id === id);
-    if (index >= 0) profiles[index] = { ...profiles[index], ...profile, lastOpenedAt: profiles[index].lastOpenedAt };
+    if (index >= 0) profiles[index] = profile;
     else profiles.push(profile);
     return profile;
   },

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
-use crate::model::{now_millis, AuthRef, BridgeSnapshot, Profile};
+use crate::model::{AuthRef, BridgeSnapshot, Profile, now_millis};
 
 const SOCKET_WAIT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -159,9 +159,8 @@ impl BridgeManager {
                     phase: if healthy { "open" } else { "stale" }.into(),
                     socket_path: Some(rb.socket.display().to_string()),
                     agent_command: healthy.then(|| self.agent_command(rb)),
-                    detail: (!healthy).then(|| {
-                        "the socket is gone or the master stopped answering".to_string()
-                    }),
+                    detail: (!healthy)
+                        .then(|| "the socket is gone or the master stopped answering".to_string()),
                     opened_at: Some(rb.opened_at),
                 }
             }
@@ -252,9 +251,18 @@ impl BridgeManager {
                     .arg("-i")
                     .arg(&key_path)
                     .arg("-o")
-                    .arg("IdentitiesOnly=yes")
-                    .arg("-o")
-                    .arg("BatchMode=yes");
+                    .arg("IdentitiesOnly=yes");
+                // A stored password is only an answer for a prompt that really
+                // comes: publickey stays the first attempt, and BatchMode would
+                // suppress the prompt entirely.
+                match password {
+                    Some(password) => {
+                        attach_askpass(&mut command, password, workdir, &mut secret_files)?
+                    }
+                    None => {
+                        command.arg("-o").arg("BatchMode=yes");
+                    }
+                }
             }
             AuthRef::Agent => {
                 command.arg("-o").arg("BatchMode=yes");
@@ -263,14 +271,7 @@ impl BridgeManager {
                 let password = password.ok_or_else(|| {
                     AppError::Bridge("this profile's password is missing from the vault".into())
                 })?;
-                let askpass = workdir.join("askpass.sh");
-                // ssh exec()s this program, so it needs the execute bit. 0700 keeps
-                // it readable and executable only by this user.
-                write_secret_file(&askpass, askpass_script(password).as_bytes(), 0o700)?;
-                secret_files.push(askpass.clone());
-                command
-                    .env("SSH_ASKPASS", &askpass)
-                    .env("SSH_ASKPASS_REQUIRE", "force");
+                attach_askpass(&mut command, password, workdir, &mut secret_files)?;
             }
         }
 
@@ -320,7 +321,9 @@ impl BridgeManager {
     /// socket lives in a short private directory under the system temp dir.
     fn socket_path_for(&self, profile_id: &str) -> Result<PathBuf, AppError> {
         create_private_dir(&self.socket_root)?;
-        let path = self.socket_root.join(format!("{}.sock", short_id(profile_id)));
+        let path = self
+            .socket_root
+            .join(format!("{}.sock", short_id(profile_id)));
         if path.as_os_str().len() > UNIX_SOCKET_LIMIT {
             return Err(AppError::Bridge(
                 "this system's socket path limit is too small for a bridge".into(),
@@ -373,9 +376,7 @@ impl BridgeManager {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(AppError::Bridge(
-                    "the server did not answer in time".into(),
-                ));
+                return Err(AppError::Bridge("the server did not answer in time".into()));
             }
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -497,6 +498,25 @@ fn askpass_script(password: &str) -> Zeroizing<String> {
     Zeroizing::new(format!("#!/bin/sh\nprintf '%s\\n' '{escaped}'\n"))
 }
 
+/// Writes the askpass helper for `password` and points ssh at it. `ssh` exec()s
+/// this program, so it needs the execute bit; 0700 keeps it readable and
+/// executable only by this user. The path is recorded so a failed open or a
+/// close removes it along with the rest of the workdir.
+fn attach_askpass(
+    command: &mut Command,
+    password: &str,
+    workdir: &Path,
+    secret_files: &mut Vec<PathBuf>,
+) -> Result<(), AppError> {
+    let askpass = workdir.join("askpass.sh");
+    write_secret_file(&askpass, askpass_script(password).as_bytes(), 0o700)?;
+    secret_files.push(askpass.clone());
+    command
+        .env("SSH_ASKPASS", &askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force");
+    Ok(())
+}
+
 fn create_private_dir(dir: &Path) -> Result<(), AppError> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -572,7 +592,8 @@ exit 0
         }
     }
 
-    const PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-material\n-----END OPENSSH PRIVATE KEY-----\n";
+    const PEM: &str =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-material\n-----END OPENSSH PRIVATE KEY-----\n";
 
     #[test]
     fn open_creates_a_socket_and_an_agent_command() {
@@ -598,11 +619,12 @@ exit 0
         let closed = manager.close(&profile).unwrap();
         assert_eq!(closed.phase, "closed");
         assert!(!Path::new(&socket).exists());
-        assert!(!dir
-            .path()
-            .join("bridges")
-            .join(short_id(&profile.id))
-            .exists());
+        assert!(
+            !dir.path()
+                .join("bridges")
+                .join(short_id(&profile.id))
+                .exists()
+        );
     }
 
     #[test]
@@ -626,7 +648,10 @@ exit 0
             .join("bridges")
             .join(short_id("profile-1"))
             .join("identity");
-        assert!(!identity.exists(), "identity file should be removed after handshake");
+        assert!(
+            !identity.exists(),
+            "identity file should be removed after handshake"
+        );
     }
 
     #[test]
@@ -713,13 +738,66 @@ sleep 30
     }
 
     #[test]
+    fn key_auth_with_a_stored_password_uses_askpass_and_stays_interactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("ssh-key-askpass-stub");
+        let argv_log = dir.path().join("ssh-argv.txt");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+sock=""
+op=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) sock="$2"; shift 2 ;;
+    -O) op="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
+if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
+[ -x "$SSH_ASKPASS" ] || exit 98
+[ "$("$SSH_ASKPASS")" = "correct horse" ] || exit 99
+: > "$sock"
+sleep 30
+"#,
+            log = argv_log.display()
+        );
+        fs::write(&stub, script).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manager = BridgeManager::for_test(dir.path(), stub);
+        let snapshot = manager
+            .open(&sample_profile(), Some(PEM), Some("correct horse"))
+            .unwrap();
+        assert_eq!(snapshot.phase, "open");
+
+        let argv = fs::read_to_string(&argv_log).unwrap();
+        let master = argv
+            .lines()
+            .find(|line| line.contains(" -N "))
+            .expect("the master spawn must be recorded");
+        assert!(
+            master.contains("-i "),
+            "the key must still be offered first: {master}"
+        );
+        assert!(
+            !master.contains("BatchMode=yes"),
+            "BatchMode disables the stored password: {master}"
+        );
+    }
+
+    #[test]
     fn a_spawn_failure_leaves_no_secret_in_the_workdir() {
         let dir = tempfile::tempdir().unwrap();
         let manager = BridgeManager::for_test(dir.path(), dir.path().join("no-such-ssh"));
         assert!(manager.open(&sample_profile(), Some(PEM), None).is_err());
 
         let workdir = dir.path().join("bridges").join(short_id("profile-1"));
-        assert!(!workdir.join("identity").exists(), "private key left on disk");
+        assert!(
+            !workdir.join("identity").exists(),
+            "private key left on disk"
+        );
         assert!(!workdir.join("askpass.sh").exists(), "askpass left on disk");
     }
 }

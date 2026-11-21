@@ -21,6 +21,8 @@ export interface Profile {
   auth: AuthRef;
   createdAt: number;
   lastOpenedAt: number | null;
+  /** The password never crosses the IPC boundary; only its presence does. */
+  hasPassword: boolean;
 }
 
 export interface ProfileInput {
@@ -30,7 +32,9 @@ export interface ProfileInput {
   port: number;
   user: string;
   auth: AuthRef;
+  /** Omit to keep the stored one; a value replaces it. */
   password?: string | null;
+  clearPassword?: boolean;
 }
 
 export interface KeySummary {

@@ -30,8 +30,10 @@ const stateWords: Record<BridgeSnapshot["phase"], string> = {
 
 function authLabel(profile: Profile, record: KeySummary | null): string {
   switch (profile.auth.kind) {
-    case "key":
-      return record ? `Key · ${record.label}` : "Key · missing from vault";
+    case "key": {
+      const base = record ? `Key · ${record.label}` : "Key · missing from vault";
+      return profile.hasPassword ? `${base} · password stored` : base;
+    }
     case "password":
       return "Password · stored in the vault";
     case "agent":
