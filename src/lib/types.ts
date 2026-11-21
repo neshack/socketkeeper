@@ -1,0 +1,60 @@
+export type VaultState = "absent" | "locked" | "unlocked";
+
+export interface VaultStatus {
+  state: VaultState;
+  path: string;
+  profileCount: number;
+  keyCount: number;
+}
+
+export type AuthRef =
+  | { kind: "key"; keyId: string }
+  | { kind: "password" }
+  | { kind: "agent" };
+
+export interface Profile {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  user: string;
+  auth: AuthRef;
+  createdAt: number;
+  lastOpenedAt: number | null;
+}
+
+export interface ProfileInput {
+  id?: string;
+  label: string;
+  host: string;
+  port: number;
+  user: string;
+  auth: AuthRef;
+  password?: string | null;
+}
+
+export interface KeySummary {
+  id: string;
+  label: string;
+  algorithm: string;
+  fingerprint: string;
+  source: string;
+  createdAt: number;
+}
+
+export interface ImportedKey {
+  key: KeySummary;
+  converted: boolean;
+  sourceFormat: string;
+}
+
+export type BridgePhase = "closed" | "opening" | "open" | "stale" | "failed";
+
+export interface BridgeSnapshot {
+  profileId: string;
+  phase: BridgePhase;
+  socketPath: string | null;
+  agentCommand: string | null;
+  detail: string | null;
+  openedAt: number | null;
+}
