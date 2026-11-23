@@ -22,7 +22,13 @@ pub struct Profile {
     rename_all_fields = "camelCase"
 )]
 pub enum AuthRef {
-    Key { key_id: String },
+    Key {
+        /// `key_id` is the name this field carried before the IPC contract
+        /// was fixed; the alias keeps a vault written by an older build
+        /// readable instead of failing the whole unlock.
+        #[serde(alias = "key_id")]
+        key_id: String,
+    },
     Password,
     Agent,
 }

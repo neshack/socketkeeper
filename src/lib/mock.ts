@@ -155,9 +155,12 @@ export const mockApi = {
   saveProfile: async (input: ProfileInput): Promise<Profile> => {
     const id = input.id ?? `p-${Math.random().toString(36).slice(2, 8)}`;
     const existing = profiles.find((candidate) => candidate.id === id);
-    const hasPassword = input.clearPassword
+    const switchedToAgent = input.auth.kind === "agent";
+    const hasPassword = switchedToAgent
       ? false
-      : Boolean(input.password) || Boolean(existing?.hasPassword);
+      : input.clearPassword
+        ? false
+        : Boolean(input.password) || Boolean(existing?.hasPassword);
     const profile: Profile = {
       id,
       label: input.label || input.host,

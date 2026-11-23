@@ -800,4 +800,181 @@ sleep 30
         );
         assert!(!workdir.join("askpass.sh").exists(), "askpass left on disk");
     }
+
+    /// Records what the stub was asked to do, so the tests can check the real
+    /// argv and the helper mode instead of trusting the implementation.
+    fn recording_stub(dir: &Path, log: &Path) -> PathBuf {
+        let path = dir.join("ssh-recording-stub");
+        // `ls -ld | cut -c1-10` keeps the mode check portable across BSD and
+        // GNU userlands; `stat -f` is macOS-only.
+        let script = format!(
+            r#"#!/bin/sh
+argv="$*"
+echo "ARGV $argv" >> "{log}"
+sock=""
+op=""
+identity=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) sock="$2"; shift 2 ;;
+    -O) op="$2"; shift 2 ;;
+    -i) identity="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
+if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
+if [ -n "$SSH_ASKPASS" ]; then
+  echo "ASKPASS_ENV=set" >> "{log}"
+  echo "ASKPASS_MODE=$(ls -ld "$SSH_ASKPASS" | cut -c1-10)" >> "{log}"
+  got=$("$SSH_ASKPASS")
+  if [ "$got" = "correct horse" ]; then echo "ASKPASS_OUT=ok" >> "{log}"; else echo "ASKPASS_OUT=bad" >> "{log}"; fi
+else
+  echo "ASKPASS_ENV=unset" >> "{log}"
+fi
+if [ -n "$identity" ]; then echo "IDENTITY_MODE=$(ls -ld "$identity" | cut -c1-10)" >> "{log}"; fi
+case "$argv" in
+  *BatchMode=yes*) echo "BATCHMODE=yes" >> "{log}" ;;
+  *) echo "BATCHMODE=no" >> "{log}" ;;
+esac
+: > "$sock"
+sleep 30
+"#,
+            log = log.display()
+        );
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn key_password_askpass_modes_and_no_secret_in_argv_or_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("argv.txt");
+        let stub = recording_stub(dir.path(), &log);
+        let manager = BridgeManager::for_test(dir.path(), stub);
+        let profile = sample_profile();
+        let snapshot = manager
+            .open(&profile, Some(PEM), Some("correct horse"))
+            .unwrap();
+        assert_eq!(snapshot.phase, "open");
+        let command = snapshot.agent_command.clone().expect("open bridge command");
+        assert!(!command.contains("correct horse"), "{command}");
+        assert!(!command.to_lowercase().contains("askpass"), "{command}");
+
+        let recorded = fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains("ASKPASS_ENV=set"), "{recorded}");
+        assert!(recorded.contains("ASKPASS_MODE=-rwx------"), "{recorded}");
+        assert!(recorded.contains("ASKPASS_OUT=ok"), "{recorded}");
+        assert!(recorded.contains("IDENTITY_MODE=-rw-------"), "{recorded}");
+        assert!(recorded.contains("BATCHMODE=no"), "{recorded}");
+        let master = recorded
+            .lines()
+            .find(|line| line.starts_with("ARGV ") && line.contains(" -N "))
+            .expect("master argv");
+        assert!(master.contains(" -i "), "{master}");
+        assert!(!master.contains("BatchMode=yes"), "{master}");
+        assert!(!master.contains("correct horse"), "{master}");
+        let check = recorded
+            .lines()
+            .find(|line| line.contains(" -O check "))
+            .expect("check argv");
+        assert!(check.contains("BatchMode=yes"), "{check}");
+        assert!(!check.contains(" -N "), "{check}");
+
+        let workdir = dir.path().join("bridges").join(short_id(&profile.id));
+        assert!(!workdir.join("askpass.sh").exists());
+        assert!(!workdir.join("identity").exists());
+        let registry = fs::read_to_string(dir.path().join("bridges.json")).unwrap();
+        assert!(!registry.contains("correct horse"), "{registry}");
+        assert!(!registry.contains("PRIVATE KEY"), "{registry}");
+        assert!(!registry.contains("askpass"), "{registry}");
+        manager.close(&profile).unwrap();
+    }
+
+    #[test]
+    fn key_without_password_keeps_batchmode_and_writes_no_askpass() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("argv.txt");
+        let stub = recording_stub(dir.path(), &log);
+        let manager = BridgeManager::for_test(dir.path(), stub);
+        let profile = sample_profile();
+        manager.open(&profile, Some(PEM), None).unwrap();
+        let recorded = fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains("ASKPASS_ENV=unset"), "{recorded}");
+        assert!(recorded.contains("BATCHMODE=yes"), "{recorded}");
+        let master = recorded
+            .lines()
+            .find(|line| line.starts_with("ARGV ") && line.contains(" -N "))
+            .expect("master argv");
+        assert!(master.contains(" -i "), "{master}");
+        assert!(master.contains("BatchMode=yes"), "{master}");
+        let workdir = dir.path().join("bridges").join(short_id(&profile.id));
+        assert!(!workdir.join("askpass.sh").exists());
+        manager.close(&profile).unwrap();
+    }
+
+    #[test]
+    fn agent_auth_writes_no_askpass_even_with_a_supplied_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("argv.txt");
+        let stub = recording_stub(dir.path(), &log);
+        let manager = BridgeManager::for_test(dir.path(), stub);
+        let mut profile = sample_profile();
+        profile.auth = AuthRef::Agent;
+        manager.open(&profile, None, Some("correct horse")).unwrap();
+        let recorded = fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains("ASKPASS_ENV=unset"), "{recorded}");
+        assert!(recorded.contains("BATCHMODE=yes"), "{recorded}");
+        let master = recorded
+            .lines()
+            .find(|line| line.starts_with("ARGV ") && line.contains(" -N "))
+            .expect("master argv");
+        assert!(!master.contains(" -i "), "{master}");
+        assert!(master.contains("BatchMode=yes"), "{master}");
+        let workdir = dir.path().join("bridges").join(short_id(&profile.id));
+        assert!(!workdir.join("askpass.sh").exists());
+        manager.close(&profile).unwrap();
+    }
+
+    #[test]
+    fn key_plus_password_failures_remove_the_workdir_and_echo_no_secret() {
+        let spawn_dir = tempfile::tempdir().unwrap();
+        let spawn_manager =
+            BridgeManager::for_test(spawn_dir.path(), spawn_dir.path().join("no-such-ssh"));
+        let error = spawn_manager
+            .open(&sample_profile(), Some(PEM), Some("correct horse"))
+            .unwrap_err();
+        assert!(error.to_string().contains("could not start ssh"), "{error}");
+        assert!(
+            !spawn_dir
+                .path()
+                .join("bridges")
+                .join(short_id("profile-1"))
+                .exists()
+        );
+
+        let exit_dir = tempfile::tempdir().unwrap();
+        let stub = exit_dir.path().join("ssh-failing-stub");
+        fs::write(
+            &stub,
+            "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let exit_manager = BridgeManager::for_test(exit_dir.path(), stub);
+        let error = exit_manager
+            .open(&sample_profile(), Some(PEM), Some("correct horse"))
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("Permission denied"), "{text}");
+        assert!(!text.contains("correct horse"), "{text}");
+        assert!(
+            !exit_dir
+                .path()
+                .join("bridges")
+                .join(short_id("profile-1"))
+                .exists()
+        );
+    }
 }

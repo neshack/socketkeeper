@@ -5,6 +5,8 @@ mod error;
 mod keys;
 mod model;
 mod vault;
+#[cfg(test)]
+mod verifier_regressions;
 
 use std::sync::Arc;
 
