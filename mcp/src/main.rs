@@ -439,7 +439,7 @@ mod tests {
         (dir, Context::new(registry_path, ssh))
     }
 
-    const REGISTRY: &str = r#"{"version":1,"bridges":[{"profileId":"p1","label":"Roadmap staging","host":"roadmap2.example.mx","port":3232,"user":"deploy","socketPath":"SOCKET","openedAt":0}]}"#;
+    const REGISTRY: &str = r#"{"version":1,"bridges":[{"profileId":"p1","label":"Roadmap staging","host":"roadmap2.example.mx","port":2222,"user":"deploy","socketPath":"SOCKET","openedAt":0}]}"#;
 
     fn request(context: &Context, body: Value) -> Value {
         handle_line(&body.to_string(), context).expect("expected a response")
@@ -525,7 +525,7 @@ mod tests {
         );
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Roadmap staging"));
-        assert!(text.contains("deploy@roadmap2.example.mx:3232"));
+        assert!(text.contains("deploy@roadmap2.example.mx:2222"));
     }
 
     #[test]

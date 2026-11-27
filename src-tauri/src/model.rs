@@ -111,6 +111,23 @@ pub struct VaultStatus {
     pub path: String,
     pub profile_count: usize,
     pub key_count: usize,
+    pub has_recovery_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultCreated {
+    pub status: VaultStatus,
+    pub recovery_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpInfo {
+    pub registry_path: String,
+    pub binary_path: String,
+    pub binary_exists: bool,
+    pub live_bridges: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

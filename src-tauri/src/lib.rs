@@ -58,6 +58,9 @@ pub fn run() {
             commands::vault_status,
             commands::vault_create,
             commands::vault_unlock,
+            commands::vault_recover,
+            commands::vault_change_password,
+            commands::vault_regenerate_recovery_key,
             commands::vault_lock,
             commands::list_profiles,
             commands::list_keys,
@@ -67,7 +70,9 @@ pub fn run() {
             commands::delete_key,
             commands::open_bridge,
             commands::close_bridge,
+            commands::close_all_bridges,
             commands::bridge_states,
+            commands::mcp_config,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Socketkeeper");

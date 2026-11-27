@@ -85,13 +85,28 @@ impl BridgeManager {
         create_private_dir(&self.root).map_err(std::io::Error::other)?;
         let _ = fs::remove_file(&self.registry_path);
 
-        let socket_root = short_socket_root();
-        if socket_root.exists() {
-            let _ = fs::remove_dir_all(&socket_root);
+        if self.socket_root.exists() {
+            let _ = fs::remove_dir_all(&self.socket_root);
         }
 
         fs::write(&owner_path, std::process::id().to_string())?;
         Ok(())
+    }
+
+    pub fn registry_path(&self) -> &Path {
+        &self.registry_path
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.running
+            .lock()
+            .map(|guard| {
+                guard
+                    .values()
+                    .filter(|rb| rb.socket.exists() && self.check_master(rb))
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     pub fn with_ssh(root: PathBuf, registry_path: PathBuf, ssh: PathBuf) -> Self {
@@ -173,19 +188,23 @@ impl BridgeManager {
         key_pem: Option<&str>,
         password: Option<&str>,
     ) -> Result<BridgeSnapshot, AppError> {
-        let mut guard = self
-            .running
-            .lock()
-            .map_err(|_| AppError::Bridge("bridge state is unavailable".into()))?;
-
-        if let Some(existing) = guard.get(&profile.id) {
-            if existing.socket.exists() && self.check_master(existing) {
-                return Ok(self.snapshot_from(profile, Some(existing)));
+        let stale = {
+            let mut guard = self
+                .running
+                .lock()
+                .map_err(|_| AppError::Bridge("bridge state is unavailable".into()))?;
+            if let Some(existing) = guard.get(&profile.id) {
+                if existing.socket.exists() && self.check_master(existing) {
+                    return Ok(self.snapshot_from(profile, Some(existing)));
+                }
             }
-        }
-        if let Some(mut stale) = guard.remove(&profile.id) {
+            guard.remove(&profile.id)
+        };
+
+        if let Some(mut stale) = stale {
             stop_child(&mut stale);
             let _ = fs::remove_dir_all(&stale.workdir);
+            let _ = fs::remove_file(&stale.socket);
         }
 
         let workdir = self.root.join(short_id(&profile.id));
@@ -194,7 +213,17 @@ impl BridgeManager {
         let socket = self.socket_path_for(&profile.id)?;
 
         match self.build_master(profile, key_pem, password, &workdir, &socket) {
-            Ok(rb) => {
+            Ok(mut rb) => {
+                let mut guard = self
+                    .running
+                    .lock()
+                    .map_err(|_| AppError::Bridge("bridge state is unavailable".into()))?;
+                if let Some(existing) = guard.get(&profile.id) {
+                    if existing.socket.exists() && self.check_master(existing) {
+                        stop_child(&mut rb);
+                        return Ok(self.snapshot_from(profile, Some(existing)));
+                    }
+                }
                 let snapshot = self.snapshot_from(profile, Some(&rb));
                 guard.insert(profile.id.clone(), rb);
                 self.publish(&guard);
@@ -582,7 +611,7 @@ exit 0
             id: "profile-1".into(),
             label: "roadmap".into(),
             host: "staging.example.edu".into(),
-            port: 3232,
+            port: 2222,
             user: "deploy".into(),
             auth: AuthRef::Key {
                 key_id: "key-1".into(),
@@ -605,7 +634,7 @@ exit 0
         assert!(Path::new(&socket).exists());
         let command = snapshot.agent_command.unwrap();
         assert!(command.contains("-S"));
-        assert!(command.contains("-p 3232"));
+        assert!(command.contains("-p 2222"));
         assert!(command.contains("\"deploy@staging.example.edu\""));
     }
 
@@ -976,5 +1005,25 @@ sleep 30
                 .join(short_id("profile-1"))
                 .exists()
         );
+    }
+
+    #[test]
+    fn snapshot_does_not_block_and_purge_respects_socket_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::for_test(dir.path(), stub_ssh(dir.path()));
+        let profile = sample_profile();
+
+        fs::create_dir_all(&manager.socket_root).unwrap();
+        let leftover = manager.socket_root.join("leftover.sock");
+        fs::write(&leftover, b"").unwrap();
+        manager.purge_stale().unwrap();
+        assert!(
+            !leftover.exists(),
+            "purge_stale should clear self.socket_root"
+        );
+
+        let snap = manager.snapshot(&profile);
+        assert_eq!(snap.phase, "closed");
+        assert_eq!(manager.live_count(), 0);
     }
 }

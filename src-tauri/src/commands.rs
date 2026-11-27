@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::State;
@@ -7,8 +8,8 @@ use crate::bridge::BridgeManager;
 use crate::error::AppError;
 use crate::keys;
 use crate::model::{
-    AuthRef, BridgeSnapshot, ImportedKey, KeySummary, Profile, ProfileInput, ProfileView,
-    VaultStatus, now_millis,
+    AuthRef, BridgeSnapshot, ImportedKey, KeySummary, McpInfo, Profile, ProfileInput, ProfileView,
+    VaultCreated, VaultStatus, now_millis,
 };
 use crate::vault::{Store, Vault};
 
@@ -23,13 +24,44 @@ pub fn vault_status(state: State<'_, AppState>) -> VaultStatus {
 }
 
 #[tauri::command]
-pub fn vault_create(state: State<'_, AppState>, password: String) -> Result<VaultStatus, AppError> {
+pub fn vault_create(
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<VaultCreated, AppError> {
     state.vault.create(&password)
 }
 
 #[tauri::command]
 pub fn vault_unlock(state: State<'_, AppState>, password: String) -> Result<VaultStatus, AppError> {
     state.vault.unlock(&password)
+}
+
+#[tauri::command]
+pub fn vault_recover(
+    state: State<'_, AppState>,
+    recovery_key: String,
+    new_password: String,
+) -> Result<VaultStatus, AppError> {
+    state.vault.recover(&recovery_key, &new_password)
+}
+
+#[tauri::command]
+pub fn vault_change_password(
+    state: State<'_, AppState>,
+    current_password: String,
+    new_password: String,
+) -> Result<VaultStatus, AppError> {
+    state
+        .vault
+        .change_password(&current_password, &new_password)
+}
+
+#[tauri::command]
+pub fn vault_regenerate_recovery_key(
+    state: State<'_, AppState>,
+    current_password: String,
+) -> Result<String, AppError> {
+    state.vault.regenerate_recovery_key(&current_password)
 }
 
 #[tauri::command]
@@ -309,6 +341,62 @@ pub fn bridge_states(state: State<'_, AppState>) -> Result<Vec<BridgeSnapshot>, 
         .iter()
         .map(|profile| state.bridges.snapshot(profile))
         .collect())
+}
+
+#[tauri::command]
+pub fn close_all_bridges(state: State<'_, AppState>) -> Result<Vec<BridgeSnapshot>, AppError> {
+    state.bridges.close_all();
+    let profiles = state.vault.with_store(|store| Ok(store.profiles.clone()))?;
+    Ok(profiles
+        .iter()
+        .map(|profile| state.bridges.snapshot(profile))
+        .collect())
+}
+
+#[tauri::command]
+pub fn mcp_config(state: State<'_, AppState>) -> McpInfo {
+    let (binary_path, binary_exists) = resolve_mcp_binary();
+    McpInfo {
+        registry_path: state.bridges.registry_path().display().to_string(),
+        binary_path,
+        binary_exists,
+        live_bridges: state.bridges.live_count(),
+    }
+}
+
+fn resolve_mcp_binary() -> (String, bool) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("socketkeeper-mcp"));
+        }
+    }
+    if let Some(workspace_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
+        candidates.push(
+            workspace_root
+                .join("mcp")
+                .join("target")
+                .join("release")
+                .join("socketkeeper-mcp"),
+        );
+        candidates.push(
+            workspace_root
+                .join("mcp")
+                .join("target")
+                .join("debug")
+                .join("socketkeeper-mcp"),
+        );
+    }
+    for candidate in &candidates {
+        if candidate.exists() {
+            return (candidate.display().to_string(), true);
+        }
+    }
+    let fallback = candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from("socketkeeper-mcp"));
+    (fallback.display().to_string(), false)
 }
 
 #[cfg(test)]

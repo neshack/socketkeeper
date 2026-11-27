@@ -10,6 +10,8 @@ pub enum AppError {
     VaultMissing,
     #[error("wrong master password or damaged vault")]
     BadPassword,
+    #[error("invalid recovery key or recovery is not configured")]
+    BadRecoveryKey,
     #[error("that key could not be read: {0}")]
     BadKey(String),
     #[error("that key format is not supported yet")]

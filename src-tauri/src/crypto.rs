@@ -14,7 +14,14 @@ pub const KEY_LEN: usize = 32;
 
 /// Binds every ciphertext to this application and vault version, so a blob
 /// cannot be silently transplanted into another context.
-const AAD: &[u8] = b"socketkeeper-vault-v1";
+pub const AAD: &[u8] = b"socketkeeper-vault-v1";
+pub const AAD_V2_PAYLOAD: &[u8] = b"socketkeeper-vault-v2-payload";
+pub const AAD_V2_SLOT_PASSWORD: &[u8] = b"socketkeeper-vault-v2-slot-password";
+pub const AAD_V2_SLOT_RECOVERY: &[u8] = b"socketkeeper-vault-v2-slot-recovery";
+
+/// 32-character unambiguous alphabet (omits 0, O, 1, I) for 5-bit-per-char encoding.
+const RECOVERY_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const RECOVERY_BYTES: usize = 20; // 160 bits -> 32 base32 chars
 
 #[derive(Debug, Clone, Copy)]
 pub struct KdfParams {
@@ -61,7 +68,20 @@ pub fn derive_key(
     Ok(out)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), AppError> {
+    seal_with_aad(key, plaintext, AAD)
+}
+
+pub fn open(key: &[u8; KEY_LEN], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, AppError> {
+    open_with_aad(key, nonce, ciphertext, AAD)
+}
+
+pub fn seal_with_aad(
+    key: &[u8; KEY_LEN],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), AppError> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let nonce = random_bytes(NONCE_LEN);
     let ciphertext = cipher
@@ -69,14 +89,19 @@ pub fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>),
             XNonce::from_slice(&nonce),
             Payload {
                 msg: plaintext,
-                aad: AAD,
+                aad,
             },
         )
         .map_err(|_| AppError::Crypto("encryption failed".into()))?;
     Ok((nonce, ciphertext))
 }
 
-pub fn open(key: &[u8; KEY_LEN], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, AppError> {
+pub fn open_with_aad(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, AppError> {
     if nonce.len() != NONCE_LEN {
         return Err(AppError::Crypto("bad nonce length".into()));
     }
@@ -86,10 +111,63 @@ pub fn open(key: &[u8; KEY_LEN], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<
             XNonce::from_slice(nonce),
             Payload {
                 msg: ciphertext,
-                aad: AAD,
+                aad,
             },
         )
         .map_err(|_| AppError::BadPassword)
+}
+
+pub fn generate_dek() -> Zeroizing<[u8; KEY_LEN]> {
+    let mut dek = Zeroizing::new([0u8; KEY_LEN]);
+    OsRng.fill_bytes(dek.as_mut());
+    dek
+}
+
+/// Generates a 160-bit recovery key formatted as `SK-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`.
+pub fn generate_recovery_key() -> Zeroizing<String> {
+    let mut bytes = Zeroizing::new([0u8; RECOVERY_BYTES]);
+    OsRng.fill_bytes(bytes.as_mut());
+
+    // Pack 160 bits (20 bytes) cleanly into 32 5-bit symbols.
+    let mut raw = Zeroizing::new(String::with_capacity(32));
+    let mut buffer: u16 = 0;
+    let mut bits: u8 = 0;
+    for &b in bytes.iter() {
+        buffer = (buffer << 8) | u16::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buffer >> bits) & 0x1f) as usize;
+            raw.push(RECOVERY_ALPHABET[idx] as char);
+        }
+    }
+
+    let mut formatted = Zeroizing::new(String::with_capacity(42));
+    formatted.push_str("SK");
+    for chunk in raw.as_bytes().chunks(4) {
+        formatted.push('-');
+        formatted.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+    }
+    formatted
+}
+
+/// Normalizes user-entered recovery keys (case-insensitive, optional hyphens/spaces/SK prefix)
+/// into the canonical 32-character symbol string.
+pub fn normalize_recovery_key(raw: &str) -> Result<Zeroizing<String>, AppError> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let body = if cleaned.len() == 34 && cleaned.starts_with("SK") {
+        &cleaned[2..]
+    } else {
+        cleaned.as_str()
+    };
+    if body.len() != 32 || !body.bytes().all(|b| RECOVERY_ALPHABET.contains(&b)) {
+        return Err(AppError::BadRecoveryKey);
+    }
+    Ok(Zeroizing::new(body.to_string()))
 }
 
 #[cfg(test)]
@@ -143,5 +221,34 @@ mod tests {
         let b = derive_key("b", &[5u8; SALT_LEN], &fast_params()).unwrap();
         let (nonce, ct) = seal(&a, b"secret").unwrap();
         assert!(open(&b, &nonce, &ct).is_err());
+    }
+
+    #[test]
+    fn aad_mismatch_is_rejected() {
+        let key = generate_dek();
+        let (nonce, ct) = seal_with_aad(&key, b"payload", AAD_V2_PAYLOAD).unwrap();
+        assert!(open_with_aad(&key, &nonce, &ct, AAD_V2_SLOT_PASSWORD).is_err());
+        assert_eq!(
+            open_with_aad(&key, &nonce, &ct, AAD_V2_PAYLOAD).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn recovery_key_roundtrips_through_normalization() {
+        let key = generate_recovery_key();
+        assert!(key.starts_with("SK-"));
+        assert_eq!(key.len(), 42);
+        let canonical = normalize_recovery_key(&key).unwrap();
+        assert_eq!(canonical.len(), 32);
+
+        let messy = key.to_lowercase().replace('-', " ");
+        assert_eq!(*normalize_recovery_key(&messy).unwrap(), *canonical);
+        assert_eq!(
+            *normalize_recovery_key(canonical.as_str()).unwrap(),
+            *canonical
+        );
+        assert!(normalize_recovery_key("SK-0000-0000").is_err());
+        assert!(normalize_recovery_key("SK-1111-1111-1111-1111-1111-1111-1111-1111").is_err());
     }
 }
