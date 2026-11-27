@@ -12,7 +12,7 @@ door instead.
 You connect once. The app opens an OpenSSH ControlMaster, keeps the socket, and hands you one line:
 
 ```
-ssh -S "/Users/you/Library/Application Support/com.socketkeeper.app/bridges/<id>/control.sock" -p 3232 deploy@host
+ssh -S "/Users/you/Library/Application Support/com.socketkeeper.app/bridges/<id>/control.sock" -p 2222 deploy@host
 ```
 
 That line carries no secret. Closing the bridge exits the master, deletes the socket, and that
@@ -36,13 +36,19 @@ Profiles, keys and passwords live in one file:
 ```
 
 - Master key: Argon2id, 64 MiB, t=3, p=1, 16-byte salt.
-- Contents: XChaCha20-Poly1305 with a fresh 24-byte nonce on every write, bound to
-  `socketkeeper-vault-v1` as associated data.
+- Envelope encryption (v2): the contents are sealed once with a random 32-byte data key using
+  XChaCha20-Poly1305 and a fresh 24-byte nonce on every write, bound to `socketkeeper-vault-v2-payload`.
+  That data key is wrapped separately for the master password and, when one exists, for the recovery
+  key, each bound to its own associated data.
+- A v1 vault upgrades to this envelope on its first unlock: same password, same data.
 - Written atomically, `0600`, in a `0700` directory.
 - Key material is zeroized on lock; the derived key never leaves the process.
 - Auto-lock after 15 minutes idle. Locking closes every bridge.
 
-Losing the master password means losing the vault. There is no recovery path, by design.
+**Recovery.** Creating a vault issues a recovery key shaped `SK-XXXX-...` (160 bits, eight groups of
+four characters). It resets the master password without losing the profiles, and changing the master
+password can rotate it. Lose both the master password and the recovery key and the data is gone:
+there is no server, no account, and no escrow.
 
 ## What it does not do
 

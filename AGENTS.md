@@ -60,14 +60,15 @@ npm run tauri dev            # app with hot reload
 npm run build                # tsc -b + vite build
 npm run tauri build          # .app and .dmg (see traps below)
 
-cargo test --manifest-path src-tauri/Cargo.toml    # 26 tests
+cargo test --manifest-path src-tauri/Cargo.toml    # 57 tests
 cargo test --manifest-path mcp/Cargo.toml          # 12 tests
 npm run mcp:build            # release MCP binary
 ```
 
 Design iteration without a Rust build: `npm run dev`, then open
-`http://localhost:5173/?mock=1`. States: `?mock=absent` (create vault), `?mock=empty` (no profiles),
-`?mock=stale` (a bridge whose master died). The mock replaces only the transport, never the UI tree.
+`http://localhost:5173/?mock=1`. States: `?mock=absent` (create vault), `?mock=locked` (unlock & recovery),
+`?mock=empty` (no profiles), `?mock=stale` (a bridge whose master died), plus `&theme=dark|light`. The mock
+replaces only the transport, never the UI tree.
 
 Headless screenshots at the shipping size:
 
@@ -80,7 +81,7 @@ Headless screenshots at the shipping size:
 
 ## Conventions
 
-- Technical artifacts in English: code, identifiers, comments, UI copy, commit messages.
+- Technical artifacts (code, identifiers, comments, docs, commit messages) in English; user-facing UI copy is in Spanish.
 - Conventional Commits. No `Co-Authored-By`, no AI attribution.
 - One commit per reviewable work unit; tests and docs travel with the behavior.
 - Test-first when a deterministic test exists and the expected outcome is clear.
@@ -92,14 +93,10 @@ Headless screenshots at the shipping size:
 
 ## Current state
 
-**Done and verified:** vault (create/unlock/lock, Argon2id + XChaCha20-Poly1305), PPK v2/v3 import
-including encrypted keys, profile store, ControlMaster bridge lifecycle with revocation, the full
-UI in the lock-chamber direction, and the MCP server. Both suites green, `.app` and `.dmg` bundle.
+**Done and verified:** vault v2 envelope encryption (create/unlock/recover/change-password/rotate-recovery-key, Argon2id + XChaCha20-Poly1305, transparent v1→v2 upgrade), PPK v2/v3 import including encrypted keys, profile store with optional password beside key, non-blocking ControlMaster bridge lifecycle with revocation and kill switch, Spanish dual-theme UI (`light`/`dark`/`system`) with collapsible rail/panels, Vault Settings, high-voltage animated LockChamber, and the MCP server. Both suites green (57 + 12 tests), `oxlint` and `vite build` clean.
 
 **Pending:**
 
-- The independent security verification of the core was still running when this handoff was written.
-  Check whether a verdict exists before assuming the crypto and key handling are reviewed.
 - Windows and Linux are designed-for but never built. On Windows the delicate part is ControlMaster
   over the system OpenSSH.
 - Local port forwarding for exploring a web app over an existing session. Deferred, not designed.

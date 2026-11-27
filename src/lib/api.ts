@@ -1,18 +1,27 @@
 import { invoke } from "@tauri-apps/api/core";
+import { translateError } from "./i18n";
+import { mockApi } from "./mock";
 import type {
   BridgeSnapshot,
   ImportedKey,
   KeySummary,
+  McpInfo,
   Profile,
   ProfileInput,
+  VaultCreated,
   VaultStatus,
 } from "./types";
-import { mockApi } from "./mock";
 
 const realApi = {
   vaultStatus: () => invoke<VaultStatus>("vault_status"),
-  vaultCreate: (password: string) => invoke<VaultStatus>("vault_create", { password }),
+  vaultCreate: (password: string) => invoke<VaultCreated>("vault_create", { password }),
   vaultUnlock: (password: string) => invoke<VaultStatus>("vault_unlock", { password }),
+  vaultRecover: (recoveryKey: string, newPassword: string) =>
+    invoke<VaultStatus>("vault_recover", { recoveryKey, newPassword }),
+  vaultChangePassword: (currentPassword: string, newPassword: string) =>
+    invoke<VaultStatus>("vault_change_password", { currentPassword, newPassword }),
+  vaultRegenerateRecoveryKey: (currentPassword: string) =>
+    invoke<string>("vault_regenerate_recovery_key", { currentPassword }),
   vaultLock: () => invoke<VaultStatus>("vault_lock"),
 
   listProfiles: () => invoke<Profile[]>("list_profiles"),
@@ -26,12 +35,14 @@ const realApi = {
 
   openBridge: (profileId: string) => invoke<BridgeSnapshot>("open_bridge", { profileId }),
   closeBridge: (profileId: string) => invoke<BridgeSnapshot>("close_bridge", { profileId }),
+  closeAllBridges: () => invoke<BridgeSnapshot[]>("close_all_bridges"),
   bridgeStates: () => invoke<BridgeSnapshot[]>("bridge_states"),
+  mcpConfig: () => invoke<McpInfo>("mcp_config"),
 };
 
 /**
- * In development the interface can render without the Rust process:
- * `http://localhost:5173/?mock=1`. Production always uses IPC.
+ * En desarrollo la interfaz puede renderizarse sin proceso Rust:
+ * `http://localhost:5173/?mock=1`. En producción siempre usa IPC real.
  */
 const useMock =
   import.meta.env.DEV &&
@@ -40,11 +51,11 @@ const useMock =
 
 export const api: typeof realApi = useMock ? mockApi : realApi;
 
-/** Tauri rejects with a plain string; normalize it for display. */
+/** Tauri rechaza con un string plano; normaliza y traduce para mostrar en UI. */
 export function errorText(error: unknown): string {
-  if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
-  return "Something went wrong. Try again.";
+  if (typeof error === "string") return translateError(error);
+  if (error instanceof Error) return translateError(error.message);
+  return "Algo salió mal. Intenta de nuevo.";
 }
 
 export async function copyText(text: string): Promise<boolean> {

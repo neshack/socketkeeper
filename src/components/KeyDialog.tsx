@@ -34,7 +34,7 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
     const picked = await open({
       multiple: false,
       directory: false,
-      title: "Choose a private key",
+      title: "Elegir una llave privada",
     });
     if (typeof picked === "string") {
       setPath(picked);
@@ -57,12 +57,11 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
         aria-labelledby="key-dialog-title"
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <h2 id="key-dialog-title">Import a key</h2>
+        <h2 id="key-dialog-title">Importar llave privada</h2>
         <p className="sub">
-          PuTTY <span className="mono">.ppk</span> files are converted to OpenSSH right here, in
-          this process, with no external tool. The key lives sealed in the vault; while a bridge
-          opens, it is written to a private temporary file for the handshake and deleted as soon as
-          the session is up.
+          Los archivos PuTTY <span className="mono">.ppk</span> se convierten a OpenSSH aquí mismo,
+          sin binarios externos. La llave se guarda cifrada en tu bóveda y solo se materializa en un
+          archivo privado durante el handshake.
         </p>
 
         {error && (
@@ -73,35 +72,40 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
 
         <form onSubmit={submit}>
           <div className="field">
-            <label>Key file</label>
+            <label>Archivo de llave</label>
             {path ? (
               <div className="picked">
                 <span className="selectable">{path}</span>
                 <button type="button" className="btn btn-quiet" onClick={pick} disabled={busy}>
-                  Change
+                  Cambiar
                 </button>
               </div>
             ) : (
-              <button type="button" className="btn btn-secondary btn-block" onClick={pick} disabled={busy}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-block"
+                onClick={pick}
+                disabled={busy}
+              >
                 <Icon name="key" />
-                Choose a .ppk, .pem or OpenSSH key
+                Elegir archivo .ppk o OpenSSH
               </button>
             )}
           </div>
 
           <div className="field">
-            <label htmlFor="k-label">Label</label>
+            <label htmlFor="k-label">Etiqueta</label>
             <input
               id="k-label"
               className="input"
               value={label}
               onChange={(e) => setLabel(e.target.value)}
-              placeholder="Cedim deploy key"
+              placeholder="Llave deploy producción"
             />
           </div>
 
           <div className="field">
-            <label htmlFor="k-pass">Key passphrase</label>
+            <label htmlFor="k-pass">Passphrase de la llave</label>
             <input
               id="k-pass"
               className="input"
@@ -109,21 +113,21 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               autoComplete="off"
-              placeholder="Leave empty if the key has none"
+              placeholder="Déjalo vacío si la llave no tiene passphrase"
             />
             <span className="hint">
-              Used to unseal the key once. The key is re-sealed under your master password, not
-              this one.
+              Se usa una sola vez para descifrar la llave al importarla; después queda sellada bajo tu
+              contraseña maestra.
             </span>
           </div>
 
           <div className="dialog-foot">
             <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>
-              Cancel
+              Cancelar
             </button>
             <button type="submit" className="btn btn-primary" disabled={!canImport}>
               {busy && <Icon name="loader" />}
-              {busy ? "Converting" : "Import key"}
+              {busy ? "Convirtiendo…" : "Importar llave"}
             </button>
           </div>
         </form>

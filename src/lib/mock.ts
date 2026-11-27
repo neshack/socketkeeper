@@ -2,15 +2,16 @@ import type {
   BridgeSnapshot,
   ImportedKey,
   KeySummary,
+  McpInfo,
   Profile,
   ProfileInput,
+  VaultCreated,
   VaultStatus,
 } from "./types";
 
 /**
- * Development-only stand-in for the Tauri IPC layer. The React tree, design
- * tokens and states are the real ones; only the transport is replaced, so a
- * browser can render and screenshot the interface without a Rust build.
+ * Sustituto de transporte solo para desarrollo (`?mock=1`). Reemplaza IPC, nunca
+ * el árbol real de UI ni los tokens de diseño.
  */
 
 const now = Date.now();
@@ -39,7 +40,7 @@ const profiles: Profile[] = [
     id: "p-roadmap",
     label: "Roadmap staging",
     host: "staging.example.edu",
-    port: 3232,
+    port: 2222,
     user: "deploy",
     auth: { kind: "key", keyId: "key-cedim" },
     createdAt: now - 86_400_000 * 9,
@@ -48,7 +49,7 @@ const profiles: Profile[] = [
   },
   {
     id: "p-billing",
-    label: "Billing API",
+    label: "API Facturación",
     host: "api.pagos.example.mx",
     port: 22,
     user: "deploy",
@@ -59,7 +60,7 @@ const profiles: Profile[] = [
   },
   {
     id: "p-archive",
-    label: "Legacy archive",
+    label: "Archivo legado",
     host: "10.0.0.14",
     port: 2222,
     user: "root",
@@ -70,15 +71,14 @@ const profiles: Profile[] = [
   },
 ];
 
-const socketPath =
-  "/Users/mac/Library/Application Support/com.socketkeeper.app/bridges/p-roadmap/control.sock";
+const socketPath = "/var/folders/sk/socketkeeper/70726f66696c6531.sock";
 
 const bridges: Record<string, BridgeSnapshot> = {
   "p-roadmap": {
     profileId: "p-roadmap",
     phase: "open",
     socketPath,
-    agentCommand: `ssh -S "${socketPath}" -p 3232 deploy@staging.example.edu`,
+    agentCommand: `ssh -S "${socketPath}" -p 2222 "deploy@staging.example.edu"`,
     detail: null,
     openedAt: now - 1000 * 60 * 24,
   },
@@ -100,7 +100,8 @@ const bridges: Record<string, BridgeSnapshot> = {
   },
 };
 
-const scenario = new URLSearchParams(window.location.search).get("mock");
+const params = new URLSearchParams(window.location.search);
+const scenario = params.get("mock");
 if (scenario === "empty") {
   profiles.length = 0;
   keys.length = 0;
@@ -111,14 +112,16 @@ if (scenario === "stale" && bridges["p-roadmap"]) {
     ...bridges["p-roadmap"],
     phase: "stale",
     agentCommand: null,
-    detail: null,
+    detail: "the socket is gone or the master stopped answering",
   };
 }
 
-let vaultState: VaultStatus["state"] = scenario === "absent" ? "absent" : "unlocked";
+let vaultState: VaultStatus["state"] =
+  scenario === "absent" ? "absent" : scenario === "locked" ? "locked" : "unlocked";
+let hasRecoveryKey = scenario !== "absent";
 
 const snapshotPath = (profileId: string) =>
-  `/Users/mac/Library/Application Support/com.socketkeeper.app/bridges/${profileId}/control.sock`;
+  `/var/folders/sk/socketkeeper/${profileId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 16)}.sock`;
 
 export const mockApi = {
   vaultStatus: async (): Promise<VaultStatus> => ({
@@ -126,16 +129,33 @@ export const mockApi = {
     path: "/Users/mac/Library/Application Support/com.socketkeeper.app/vault.json",
     profileCount: profiles.length,
     keyCount: keys.length,
+    hasRecoveryKey,
   }),
 
-  vaultCreate: async (): Promise<VaultStatus> => {
+  vaultCreate: async (): Promise<VaultCreated> => {
     vaultState = "unlocked";
-    return mockApi.vaultStatus();
+    hasRecoveryKey = true;
+    return {
+      status: await mockApi.vaultStatus(),
+      recoveryKey: "SK-7K9M-2P4Q-8R3T-5W6X-9Y2Z-4A8B-6C7D-3E5F",
+    };
   },
 
   vaultUnlock: async (): Promise<VaultStatus> => {
     vaultState = "unlocked";
     return mockApi.vaultStatus();
+  },
+
+  vaultRecover: async (): Promise<VaultStatus> => {
+    vaultState = "unlocked";
+    return mockApi.vaultStatus();
+  },
+
+  vaultChangePassword: async (): Promise<VaultStatus> => mockApi.vaultStatus(),
+
+  vaultRegenerateRecoveryKey: async (): Promise<string> => {
+    hasRecoveryKey = true;
+    return "SK-9A4C-7E2G-5H8J-3K6M-8N2P-4Q7R-6S9T-2W5X";
   },
 
   vaultLock: async (): Promise<VaultStatus> => {
@@ -209,7 +229,7 @@ export const mockApi = {
       profileId,
       phase: "open",
       socketPath: socket,
-      agentCommand: `ssh -S "${socket}" -p ${profile?.port ?? 22} ${profile?.user ?? "user"}@${profile?.host ?? "host"}`,
+      agentCommand: `ssh -S "${socket}" -p ${profile?.port ?? 22} "${profile?.user ?? "user"}@${profile?.host ?? "host"}"`,
       detail: null,
       openedAt: Date.now(),
     };
@@ -230,6 +250,20 @@ export const mockApi = {
     return closed;
   },
 
+  closeAllBridges: async (): Promise<BridgeSnapshot[]> => {
+    Object.keys(bridges).forEach((id) => {
+      bridges[id] = {
+        profileId: id,
+        phase: "closed",
+        socketPath: null,
+        agentCommand: null,
+        detail: null,
+        openedAt: null,
+      };
+    });
+    return mockApi.bridgeStates();
+  },
+
   bridgeStates: async (): Promise<BridgeSnapshot[]> =>
     profiles.map(
       (profile) =>
@@ -242,4 +276,11 @@ export const mockApi = {
           openedAt: null,
         },
     ),
+
+  mcpConfig: async (): Promise<McpInfo> => ({
+    registryPath: "/Users/mac/Library/Application Support/com.socketkeeper.app/bridges.json",
+    binaryPath: "/Users/mac/Proyectos/socketkeeper/mcp/target/release/socketkeeper-mcp",
+    binaryExists: true,
+    liveBridges: Object.values(bridges).filter((b) => b.phase === "open").length,
+  }),
 };

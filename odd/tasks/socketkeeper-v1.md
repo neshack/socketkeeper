@@ -17,6 +17,12 @@ Branch: `main`. Delivery strategy: `exception-ok` (personal tool, single branch,
 - **S10** The MCP cannot grant access. It has no tool that opens, creates, modifies or closes a bridge, and it fails closed when nothing is live. Granting access stays a human action in the app.
 - **S11** Secrets never reach the MCP. It reads only a non-secret registry (label, host, port, user, socket path) and never the vault, a key, or a passphrase.
 - **S12** A profile may store the account password *alongside* a stored key: "quiero también que se pueda almacenar el password del usuario adicional a la llave en el profile". The password stays a vault secret: it only answers the server's password prompt after publickey, is never returned to the UI (the IPC exposes a `hasPassword` flag, never the value), never enters the copyable command or the MCP registry, and is removed only by an explicit clear, by deleting the profile, or by switching auth to agent. A key profile with a stored password keeps publickey as the first attempt.
+- **S13** Offline master password recovery via Vault v2 envelope encryption: a random 256-bit DEK encrypts the store; two Argon2id + XChaCha20-Poly1305 key slots wrap the DEK (master password slot and 160-bit recovery key slot), with transparent v1→v2 upgrade on unlock, password change, and recovery key rotation.
+- **S14** Non-blocking `BridgeManager::open` (release mutex while `ssh` starts/waits), global `close_all_bridges` kill switch, `mcp_config` non-secret inspection command, and `purge_stale` respecting `self.socket_root`.
+- **S15** Full Spanish UI localization across all views, dialogs, states, error translations, and `index.html` (`lang="es"`).
+- **S16** Dual Light & Dark theme system (`Sistema / Claro / Oscuro`) meeting WCAG AA contrast (≥ 4.5:1) with persisted preference.
+- **S17** Improved panel hierarchy, collapsible rail (`⌘B`) and collapsible sections/panels, profile quick search (`⌘K`), keyboard shortcuts (`⌘L`), MCP setup panel, kill switch, and Vault Settings dialog (theme, auto-lock timeout, password change, recovery key).
+- **S18** Kinetic high-voltage energy flow animation in `LockChamber` (armored gates, ignition in `opening`, directional glowing energy conduit + pulse packets + arc filament in `open`, severed hazard state in `stale`/`failed`, full `prefers-reduced-motion` support).
 
 Acceptance checks: S3 verified by unit tests over real PPK v2/v3 fixtures (plain and encrypted) plus a round-trip through OpenSSH's own parser; S4 by tests that a wrong master password fails closed and that ciphertext never equals plaintext; S2 by the bridge lifecycle state machine over a stub ssh binary, with the real ControlMaster verified manually against a live server.
 
@@ -36,8 +42,16 @@ Acceptance checks: S3 verified by unit tests over real PPK v2/v3 fixtures (plain
 - T12 MCP docs and wiring — S9 — inline — ✅ README config snippet, `mcp:build` script, PRODUCT.md updated.
 - T13 fix the `AuthRef` IPC contract — S6, S12 — inline — ✅ `rename_all_fields` on the enum plus a model test that deserializes the exact UI payload; RED observed as `missing field 'key_id'`. Evidence: `5553c0c`.
 - T14 store a password beside a stored key — S12 — inline — ✅ three-state password in `ProfileInput`, `hasPassword` only in `ProfileView`, askpass written for key profiles that carry one, `BatchMode` dropped there. 40 tests; RED observed in the bridge test for the prompt path. Evidence: `5553c0c`.
+- T15 Vault v2 envelope encryption & recovery key — S13 — inline — ✅ 256-bit DEK + Argon2id/XChaCha20-Poly1305 password & 160-bit recovery slots, transparent v1→v2 upgrade, password rotation & recovery key rotation; 5 new vault tests + 2 crypto tests.
+- T16 non-blocking bridge open, kill switch & mcp_config IPC — S14 — inline — ✅ `BridgeManager::open` drops mutex during `ssh` startup, `purge_stale` clears `self.socket_root`, `close_all_bridges` & `mcp_config` IPC commands registered.
+- T17 dual light/dark theme tokens & Spanish localization — S15, S16 — inline — ✅ dual `[data-theme="light"]` / `[data-theme="dark"]` tokens in `src/styles.css`, `DESIGN.md` updated, full Spanish UI & `src/lib/i18n.ts` error translation.
+- T18 collapsible rail/panels, quick search, settings & recovery UI — S17 — inline — ✅ `CollapsiblePanel`, compact rail (`⌘B`), quick search (`⌘K`), `⌘L` lock, MCP panel, kill switch, `SettingsDialog`, and recovery onboarding/unlock flows.
+- T19 high-voltage energy flow LockChamber animation — S18 — inline — ✅ armored articulated gates, ignition sweep (`opening`), glowing conduit + harmonic arcs + traveling packets (`open`), severed `CORTE` state (`stale`/`failed`), `prefers-reduced-motion`.
+- T20 full test suite, lint, build & headless visual audit — S13..S18 — inline — ✅ `cargo test` (57 + 12), `oxlint` (0 warnings/errors), `tsc -b + vite build` clean, 4 headless Chrome screenshots inspected (`open-dark`, `open-light`, `stale-dark`, `locked-dark`).
 
 ## Log
+
+- **L14** (2026-11-27) Upgraded vault to v2 envelope encryption (`S13`), removed `BridgeManager::open` mutex contention (`S14`), localized the full UI to Spanish (`S15`), added light/dark theme support (`S16`), added collapsible rail/panels, quick search, kill switch, MCP config panel and Vault Settings (`S17`), and redesigned `LockChamber` with kinetic energy flow (`S18`).
 
 - **L1** (2026-11-21) User request, verbatim: "Quiero que generes un directorio y en el una app de escritorio multiplataforma que permita de forma fácil y práctica hacer estos puestos con sockets para que agentes puedan conectarse a los servidores de forma segura, quiero que la app resuelva el tema de las llaves, que guarde perfiles y datos de forma encriptada, segura y local, muy visual e intuitiva en su UI UX, utiliza las skills de UI UX Pro Max e Impeccable para el diseño de la app"
 - **L2** Decisions confirmed by the user: Tauri v2; personal/small-team tool; macOS first.

@@ -70,8 +70,7 @@ export function ProfileDialog({
       port: portNumber,
       user: user.trim(),
       auth,
-      // A blank field means "keep whatever the vault holds": the stored secret
-      // never travels back to the UI, so there is nothing to prefill.
+      // Un campo vacío significa "conservar la contraseña actual en la bóveda".
       password: password || null,
       clearPassword: kind === "agent" ? false : clearPassword,
     });
@@ -86,10 +85,10 @@ export function ProfileDialog({
         aria-labelledby="profile-dialog-title"
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <h2 id="profile-dialog-title">{profile ? "Edit profile" : "New profile"}</h2>
+        <h2 id="profile-dialog-title">{profile ? "Editar perfil" : "Nuevo perfil"}</h2>
         <p className="sub">
-          A profile is a server you already have access to. The vault keeps whatever it needs to
-          open the bridge; the agent never gets a copy.
+          Un perfil representa un servidor al que ya tienes acceso. La bóveda resguarda las
+          credenciales; el agente nunca recibe copia alguna.
         </p>
 
         {error && (
@@ -100,31 +99,31 @@ export function ProfileDialog({
 
         <form onSubmit={submit}>
           <div className="field">
-            <label htmlFor="p-label">Label</label>
+            <label htmlFor="p-label">Etiqueta</label>
             <input
               id="p-label"
               className="input"
               value={label}
               onChange={(e) => setLabel(e.target.value)}
-              placeholder="Roadmap staging"
+              placeholder="Servidor staging"
             />
           </div>
 
           <div className="row">
             <div className="field" style={{ flex: 2 }}>
-              <label htmlFor="p-host">Host or subdomain</label>
+              <label htmlFor="p-host">Host, IP o subdominio</label>
               <input
                 id="p-host"
                 className="input mono"
                 value={host}
                 onChange={(e) => setHost(e.target.value)}
-                placeholder="roadmap2.example.edu.mx"
+                placeholder="servidor.ejemplo.mx"
                 autoCapitalize="none"
                 spellCheck={false}
               />
             </div>
             <div className="field" style={{ flex: 1 }}>
-              <label htmlFor="p-port">Port</label>
+              <label htmlFor="p-port">Puerto</label>
               <input
                 id="p-port"
                 className="input mono"
@@ -136,51 +135,51 @@ export function ProfileDialog({
           </div>
 
           <div className="field">
-            <label htmlFor="p-user">User</label>
+            <label htmlFor="p-user">Usuario</label>
             <input
               id="p-user"
               className="input mono"
               value={user}
               onChange={(e) => setUser(e.target.value)}
-              placeholder="deploy"
+              placeholder="operador"
               autoCapitalize="none"
               spellCheck={false}
             />
           </div>
 
           <div className="field">
-            <label>Authentication</label>
+            <label>Autenticación</label>
             <div className="segmented">
               <button
                 type="button"
                 aria-pressed={kind === "key"}
                 onClick={() => setKind("key")}
               >
-                Key
+                Llave
               </button>
               <button
                 type="button"
                 aria-pressed={kind === "password"}
                 onClick={() => setKind("password")}
               >
-                Password
+                Contraseña
               </button>
               <button
                 type="button"
                 aria-pressed={kind === "agent"}
                 onClick={() => setKind("agent")}
               >
-                SSH agent
+                Agente SSH
               </button>
             </div>
           </div>
 
           {kind === "key" && (
             <div className="field">
-              <label htmlFor="p-key">Stored key</label>
+              <label htmlFor="p-key">Llave almacenada</label>
               {keys.length === 0 ? (
                 <span className="hint">
-                  No keys in the vault yet. Import a .ppk or an OpenSSH key first.
+                  Aún no hay llaves en la bóveda. Importa primero un archivo .ppk o OpenSSH.
                 </span>
               ) : (
                 <select
@@ -202,7 +201,7 @@ export function ProfileDialog({
           {kind !== "agent" && (
             <div className="field">
               <label htmlFor="p-password">
-                {kind === "password" ? "Password" : "Server password (optional)"}
+                {kind === "password" ? "Contraseña" : "Contraseña del usuario (opcional)"}
               </label>
               <input
                 id="p-password"
@@ -213,36 +212,38 @@ export function ProfileDialog({
                 disabled={clearPassword}
                 autoComplete="new-password"
                 placeholder={
-                  profile?.hasPassword && !clearPassword ? "Leave blank to keep the stored one" : ""
+                  profile?.hasPassword && !clearPassword
+                    ? "Déjalo vacío para conservar la guardada"
+                    : ""
                 }
               />
               <span className="hint">
                 {kind === "password"
-                  ? "Stored sealed in the vault and handed to ssh through a temporary helper that is deleted right after the handshake."
-                  : "Used only if the server asks for a password after the key. Stored sealed in the vault, deleted from disk right after the handshake, and never handed to the agent."}
+                  ? "Se guarda cifrada en la bóveda y se pasa a ssh mediante un helper temporal que se elimina tras la conexión."
+                  : "Se usa solo si el servidor pide contraseña además de la llave. Permanece cifrada y nunca llega al agente."}
               </span>
               {profile?.hasPassword && (
                 <span className="hint">
                   {clearPassword ? (
                     <>
-                      The stored password will be removed when you save.{" "}
+                      La contraseña guardada se eliminará al guardar.{" "}
                       <button
                         type="button"
                         className="link"
                         onClick={() => setClearPassword(false)}
                       >
-                        Keep it
+                        Conservarla
                       </button>
                     </>
                   ) : (
                     <>
-                      A password is stored.{" "}
+                      Hay una contraseña guardada.{" "}
                       <button
                         type="button"
                         className="link"
                         onClick={() => setClearPassword(true)}
                       >
-                        Clear it
+                        Quitarla
                       </button>
                     </>
                   )}
@@ -253,11 +254,11 @@ export function ProfileDialog({
 
           <div className="dialog-foot">
             <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>
-              Cancel
+              Cancelar
             </button>
             <button type="submit" className="btn btn-primary" disabled={!canSave}>
               {busy && <Icon name="loader" />}
-              {busy ? "Saving" : profile ? "Save changes" : "Add profile"}
+              {busy ? "Guardando…" : profile ? "Guardar cambios" : "Agregar perfil"}
             </button>
           </div>
         </form>

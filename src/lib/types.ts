@@ -5,7 +5,23 @@ export interface VaultStatus {
   path: string;
   profileCount: number;
   keyCount: number;
+  hasRecoveryKey: boolean;
 }
+
+export interface VaultCreated {
+  status: VaultStatus;
+  recoveryKey: string;
+}
+
+export interface McpInfo {
+  registryPath: string;
+  binaryPath: string;
+  binaryExists: boolean;
+  liveBridges: number;
+}
+
+export type ThemePreference = "system" | "light" | "dark";
+export type AutoLockMinutes = 5 | 15 | 30 | 0;
 
 export type AuthRef =
   | { kind: "key"; keyId: string }
