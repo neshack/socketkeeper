@@ -1,6 +1,7 @@
 [package]
 name = "socketkeeper-mcp"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 description = "MCP server that exposes the bridges Socketkeeper has already granted. It never opens one."
 

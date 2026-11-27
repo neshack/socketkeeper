@@ -97,3 +97,7 @@ npm run tauri build    # .app bundle
 ```
 
 Requires Rust 1.90+, Node 20+, and the system OpenSSH client.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
