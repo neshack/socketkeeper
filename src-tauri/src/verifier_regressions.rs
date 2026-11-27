@@ -27,8 +27,8 @@ fn key_profile(id: &str, password: Option<&str>, clear: bool) -> ProfileInput {
         id: Some(id.into()),
         label: "Verifier".into(),
         host: "192.0.2.10".into(),
-        port: 3232,
-        user: "deploy".into(),
+        port: 2222,
+        user: "operator".into(),
         auth: AuthRef::Key {
             key_id: "k1".into(),
         },

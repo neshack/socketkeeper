@@ -320,7 +320,7 @@ mod tests {
         let mut store = Store::default();
         store.keys.push(KeyRecord {
             id: "k1".into(),
-            label: "roadmap2_deploy".into(),
+            label: "staging_key".into(),
             algorithm: "ssh-rsa".into(),
             fingerprint: "SHA256:fixture".into(),
             source: "ppk".into(),
@@ -333,10 +333,10 @@ mod tests {
     fn key_profile(password: Option<&str>) -> ProfileInput {
         ProfileInput {
             id: Some("p1".into()),
-            label: "Roadmap".into(),
+            label: "Staging".into(),
             host: "192.0.2.10".into(),
-            port: 3232,
-            user: "deploy".into(),
+            port: 2222,
+            user: "operator".into(),
             auth: AuthRef::Key {
                 key_id: "k1".into(),
             },

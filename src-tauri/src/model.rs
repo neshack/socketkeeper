@@ -194,10 +194,10 @@ mod tests {
     fn profile_input_accepts_the_camel_case_key_reference() {
         let payload = r#"{
             "id": null,
-            "label": "CEDIM Roadmap2 Server 1",
+            "label": "Staging server",
             "host": "192.0.2.10",
-            "port": 3232,
-            "user": "deploy",
+            "port": 2222,
+            "user": "operator",
             "auth": { "kind": "key", "keyId": "6f1c" },
             "password": null
         }"#;
@@ -207,6 +207,27 @@ mod tests {
             AuthRef::Key { key_id } => assert_eq!(key_id, "6f1c"),
             other => panic!("expected a key reference, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn profile_input_reads_an_explicit_clear_password() {
+        let payload = r#"{
+            "id": "p1",
+            "label": "Staging server",
+            "host": "192.0.2.10",
+            "port": 2222,
+            "user": "operator",
+            "auth": { "kind": "key", "keyId": "6f1c" },
+            "password": null,
+            "clearPassword": true
+        }"#;
+        let input: ProfileInput =
+            serde_json::from_str(payload).expect("the clear payload must deserialize");
+        assert!(
+            input.clear_password,
+            "an explicit clear must survive the boundary"
+        );
+        assert_eq!(input.password, None, "a clear never carries a value");
     }
 
     #[test]
