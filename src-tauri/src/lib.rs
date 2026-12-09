@@ -43,6 +43,16 @@ pub fn run() {
                 vault: Arc::new(Vault::new(data_dir)),
                 bridges,
             });
+
+            // The window is created hidden. Windows gets no native frame: the
+            // design is a custom titlebar, mirroring the hidden title on macOS.
+            // The shared config cannot express this per platform, so the
+            // decoration is switched here before the window is shown.
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                let _ = window.set_decorations(false);
+                let _ = window.show();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {

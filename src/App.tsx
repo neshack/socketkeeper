@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errorText } from "./lib/api";
+import { modKey } from "./lib/platform";
 import type {
   AutoLockMinutes,
   BridgePhase,
@@ -507,7 +508,11 @@ export default function App() {
             type="button"
             className="icon-btn"
             aria-label={railCollapsed ? "Mostrar barra lateral" : "Colapsar barra lateral"}
-            title={railCollapsed ? "Mostrar barra lateral (⌘B)" : "Colapsar barra lateral (⌘B)"}
+            title={
+              railCollapsed
+                ? `Mostrar barra lateral (${modKey}B)`
+                : `Colapsar barra lateral (${modKey}B)`
+            }
             onClick={() => setRailCollapsed((prev) => !prev)}
           >
             <Icon name="sidebar" size={15} />
@@ -555,7 +560,7 @@ export default function App() {
           <button
             type="button"
             className="icon-btn"
-            title="Bloquear bóveda (⌘L)"
+            title={`Bloquear bóveda (${modKey}L)`}
             onClick={handleLock}
           >
             <Icon name="lock" size={14} />

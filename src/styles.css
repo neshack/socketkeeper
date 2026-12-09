@@ -186,6 +186,46 @@ select {
   gap: 6px;
 }
 
+/* ---------- windows chrome ---------- */
+
+/* macOS keeps the native traffic lights; Windows draws its own controls, so
+   the titlebar loses the traffic-light gutter and makes room on the right. */
+[data-platform="windows"] .titlebar {
+  padding-left: 12px;
+  padding-right: 150px;
+}
+
+.window-controls {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 80;
+  display: flex;
+  height: var(--titlebar);
+}
+
+.window-btn {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: var(--titlebar);
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: default;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.window-btn:hover {
+  background: var(--paper-sunk);
+  color: var(--ink);
+}
+
+.window-btn-close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
+
 .icon-btn {
   position: relative;
   display: inline-flex;

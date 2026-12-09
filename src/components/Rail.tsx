@@ -1,4 +1,5 @@
 import { useState, type RefObject } from "react";
+import { modKey } from "../lib/platform";
 import type { BridgePhase, KeySummary, Profile } from "../lib/types";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { Icon } from "./Icon";
@@ -137,7 +138,7 @@ export function Rail({
             type="text"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Filtrar perfil o host… (⌘K)"
+            placeholder={`Filtrar perfil o host… (${modKey}K)`}
             aria-label="Filtrar perfiles"
           />
           {searchQuery && (
@@ -259,7 +260,7 @@ export function Rail({
               ? `${liveCount} ${liveCount === 1 ? "puente activo" : "puentes activos"}`
               : "Ningún puente abierto"}
           </span>
-          <span>⌘B</span>
+          <span>{modKey}B</span>
         </p>
       </div>
     </aside>
