@@ -195,6 +195,11 @@ select {
   padding-right: 150px;
 }
 
+/* The drag strip of the lock screens carries the theme button on the right. */
+[data-platform="windows"] .drag-strip {
+  padding-right: 150px;
+}
+
 .window-controls {
   position: fixed;
   top: 0;

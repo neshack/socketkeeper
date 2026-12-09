@@ -117,16 +117,6 @@ impl BridgeManager {
             .unwrap_or(0)
     }
 
-    pub fn with_ssh(root: PathBuf, registry_path: PathBuf, ssh: PathBuf) -> Self {
-        Self {
-            ssh: Some(ssh),
-            root,
-            registry_path,
-            socket_root: short_socket_root(),
-            running: Mutex::new(HashMap::new()),
-        }
-    }
-
     /// The ssh binary that can multiplex, or a clear error when the platform
     /// has none.
     fn ssh(&self) -> Result<&Path, AppError> {
