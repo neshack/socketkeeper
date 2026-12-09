@@ -27,7 +27,7 @@ Acceptance checks: S2 by unit tests over a fake Git layout plus the observed mux
 - T5 MCP on Windows: registry default, ssh resolution, `.exe` suffix, tests — S7 — inline — ✅ `%APPDATA%\com.socketkeeper.app\bridges.json`, MSYS ssh resolver, `.exe` in `resolve_mcp_binary`, console hidden; Windows registry-default test.
 - T6 UI/window: `tauri.windows.conf.json`, window controls, Ctrl hints, CSS — S9 — inline — ✅ window created hidden and shown after setup; on Windows the frame is removed at runtime and `WindowControls` (minimize/maximize/close) draws the chrome, with the window permissions added to the capability; shortcut hints read Ctrl on Windows; macOS traffic-light gutter kept only on macOS; `tsc -b` + `vite build` clean and the mock rendered at 1180×780.
 - T7 docs: README, PRODUCT.md, AGENTS.md, feature log mirror — S10 — inline — ✅ README states macOS+Windows and the Git for Windows requirement; PRODUCT.md operating context, constraints and open decisions updated; AGENTS.md gained the Windows traps (native ssh has no mux, DACL privacy, JSON path escaping) and honest pending items (Linux unverified).
-- T8 full verification: both suites, `npm run build`, `npm run tauri build`; evidence recorded and work-unit commits made.
+- T8 full verification: both suites, `npm run build`, `npm run tauri build`; evidence recorded and work-unit commits made. ✅ app 53 + MCP 12 green on Windows, `tsc -b` + `vite build` clean, installers `Socketkeeper_0.1.0_x64_en-US.msi` (3.55 MiB) and `Socketkeeper_0.1.0_x64-setup.exe` (2.45 MiB), the release exe boots with main window "Socketkeeper". Still unverified: a real end-to-end bridge against a live SSH server, because this machine has none.
 
 ## Log
 
