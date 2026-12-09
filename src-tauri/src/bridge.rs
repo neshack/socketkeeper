@@ -51,7 +51,9 @@ struct RunningBridge {
 /// Owns the OpenSSH master processes. One master per profile, each with its own
 /// socket, and closing the master is what revokes the agent's access.
 pub struct BridgeManager {
-    ssh: PathBuf,
+    /// `None` when the platform has no multiplexing-capable ssh installed;
+    /// opening a bridge then reports that instead of spawning a broken one.
+    ssh: Option<PathBuf>,
     root: PathBuf,
     registry_path: PathBuf,
     socket_root: PathBuf,
@@ -60,7 +62,13 @@ pub struct BridgeManager {
 
 impl BridgeManager {
     pub fn new(root: PathBuf, registry_path: PathBuf) -> Self {
-        Self::with_ssh(root, registry_path, PathBuf::from("ssh"))
+        Self {
+            ssh: default_ssh(),
+            root,
+            registry_path,
+            socket_root: short_socket_root(),
+            running: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Removes anything left behind by a previous run: bridge directories hold
@@ -111,7 +119,7 @@ impl BridgeManager {
 
     pub fn with_ssh(root: PathBuf, registry_path: PathBuf, ssh: PathBuf) -> Self {
         Self {
-            ssh,
+            ssh: Some(ssh),
             root,
             registry_path,
             socket_root: short_socket_root(),
@@ -119,10 +127,22 @@ impl BridgeManager {
         }
     }
 
+    /// The ssh binary that can multiplex, or a clear error when the platform
+    /// has none.
+    fn ssh(&self) -> Result<&Path, AppError> {
+        self.ssh.as_deref().ok_or_else(|| {
+            AppError::Bridge(
+                "Git for Windows is required on Windows: only its ssh supports ControlMaster. \
+                 Install it from git-scm.com (or set SOCKETKEEPER_SSH) and reopen the bridge."
+                    .into(),
+            )
+        })
+    }
+
     #[cfg(test)]
     fn for_test(dir: &Path, ssh: PathBuf) -> Self {
         Self {
-            ssh,
+            ssh: Some(ssh),
             root: dir.join("bridges"),
             registry_path: dir.join("bridges.json"),
             socket_root: dir.join("sockets"),
@@ -173,7 +193,11 @@ impl BridgeManager {
                     profile_id: profile.id.clone(),
                     phase: if healthy { "open" } else { "stale" }.into(),
                     socket_path: Some(rb.socket.display().to_string()),
-                    agent_command: healthy.then(|| self.agent_command(rb)),
+                    agent_command: if healthy {
+                        self.agent_command(rb)
+                    } else {
+                        None
+                    },
                     detail: (!healthy)
                         .then(|| "the socket is gone or the master stopped answering".to_string()),
                     opened_at: Some(rb.opened_at),
@@ -248,7 +272,7 @@ impl BridgeManager {
     ) -> Result<RunningBridge, AppError> {
         let destination = format!("{}@{}", profile.user, profile.host);
 
-        let mut command = Command::new(&self.ssh);
+        let mut command = Command::new(self.ssh()?);
         command
             .arg("-M")
             .arg("-S")
@@ -307,8 +331,12 @@ impl BridgeManager {
         let log_path = workdir.join("ssh.log");
         let log = fs::File::create(&log_path)?;
         set_private_mode(&log, 0o600)?;
+        crate::private_fs::restrict_path(&log_path)?;
         command.stderr(Stdio::from(log));
         command.arg("-N").arg(&destination);
+        // A GUI process spawning a console program would flash (or keep) a
+        // console window on Windows.
+        hide_console(&mut command);
 
         let child = command
             .spawn()
@@ -420,7 +448,8 @@ impl BridgeManager {
     }
 
     fn run_control(&self, rb: &RunningBridge, operation: &str) -> Result<(), AppError> {
-        let output = Command::new(&self.ssh)
+        let mut command = Command::new(self.ssh()?);
+        command
             .arg("-S")
             .arg(&rb.socket)
             .arg("-p")
@@ -430,7 +459,9 @@ impl BridgeManager {
             .arg("-O")
             .arg(operation)
             .arg(&rb.destination)
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        hide_console(&mut command);
+        let output = command
             .output()
             .map_err(|e| AppError::Bridge(format!("could not query the master: {e}")))?;
         if output.status.success() {
@@ -440,15 +471,31 @@ impl BridgeManager {
         }
     }
 
-    fn agent_command(&self, rb: &RunningBridge) -> String {
+    fn agent_command(&self, rb: &RunningBridge) -> Option<String> {
+        let ssh = self.ssh.as_deref()?;
         // Quote the destination: this string is pasted into an agent, and an
         // unquoted host with shell metacharacters would be executed there.
-        format!(
-            "ssh -S \"{}\" -p {} \"{}\"",
-            rb.socket.display(),
-            rb.port,
-            rb.destination
-        )
+        #[cfg(windows)]
+        {
+            // `ssh` in PowerShell is the native Win32 one, which cannot use the
+            // control socket, so the command names the MSYS binary explicitly.
+            Some(windows_agent_command(
+                ssh,
+                &rb.socket,
+                rb.port,
+                &rb.destination,
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = ssh;
+            Some(format!(
+                "ssh -S \"{}\" -p {} \"{}\"",
+                rb.socket.display(),
+                rb.port,
+                rb.destination
+            ))
+        }
     }
 }
 
@@ -491,15 +538,26 @@ fn short_id(profile_id: &str) -> String {
 }
 
 /// The control socket needs a short path; the app data directory does not fit.
-/// `temp_dir()` is per-user on macOS, so a directory inside it belongs to this
-/// user alone once it is created with 0700.
+/// `temp_dir()` is per-user on macOS and Windows, so a directory inside it
+/// belongs to this user alone once it is created private.
+///
+/// On Windows the socket is a Cygwin AF_UNIX emulation file, so the same short
+/// path discipline applies; if the temp path is too long, `socket_path_for`
+/// reports it instead of silently producing an unusable socket.
 fn short_socket_root() -> PathBuf {
     let candidate = std::env::temp_dir().join("socketkeeper");
     let worst_case = candidate.as_os_str().len() + 1 + 16 + 5;
     if worst_case <= UNIX_SOCKET_LIMIT {
         candidate
     } else {
-        PathBuf::from(format!("/tmp/sk{}", std::process::id()))
+        #[cfg(unix)]
+        {
+            PathBuf::from(format!("/tmp/sk{}", std::process::id()))
+        }
+        #[cfg(not(unix))]
+        {
+            candidate
+        }
     }
 }
 
@@ -516,10 +574,123 @@ fn process_is_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
+/// Windows has no `kill -0`. `tasklist` filtered to one PID answers the same
+/// question without a new dependency, and its CSV output keeps the check
+/// locale-independent: the PID is the second quoted field.
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let needle = format!("\"{pid}\"");
+    text.lines().any(|line| {
+        line.split(',')
+            .nth(1)
+            .is_some_and(|field| field.trim() == needle)
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn process_is_alive(_pid: u32) -> bool {
     false
 }
+
+/// The ssh that can multiplex. On Windows only the MSYS OpenSSH from Git for
+/// Windows implements ControlMaster; the native Win32 OpenSSH fails with
+/// "getsockname failed: Not a socket". Elsewhere the system `ssh` is used.
+fn default_ssh() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        resolve_windows_ssh()
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from("ssh"))
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_ssh() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("SOCKETKEEPER_SSH") {
+        if !explicit.is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
+    }
+    ssh_candidates(find_on_path("git.exe"))
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Every place a Git for Windows install keeps its MSYS ssh, most specific
+/// first: the install that owns the `git.exe` on PATH, the standard locations,
+/// and the per-user winget/scoop-style install.
+#[cfg(windows)]
+fn ssh_candidates(git_in_path: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(root) = git_in_path
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        candidates.push(root.join("usr").join("bin").join("ssh.exe"));
+    }
+    for root in ["C:\\Program Files\\Git", "C:\\Program Files (x86)\\Git"] {
+        candidates.push(PathBuf::from(root).join("usr").join("bin").join("ssh.exe"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local)
+                .join("Programs")
+                .join("Git")
+                .join("usr")
+                .join("bin")
+                .join("ssh.exe"),
+        );
+    }
+    candidates
+}
+
+#[cfg(windows)]
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(windows)]
+fn windows_agent_command(ssh: &Path, socket: &Path, port: u16, destination: &str) -> String {
+    // PowerShell: single-quoted paths are literal, and the destination is
+    // charset-validated when the profile is saved.
+    format!(
+        "& '{}' -S '{}' -p {} \"{}\"",
+        ssh.display(),
+        socket.display(),
+        port,
+        destination
+    )
+}
+
+/// A GUI process must not open a console window for the ssh it spawns.
+#[cfg(windows)]
+fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_command: &mut Command) {}
 
 fn askpass_script(password: &str) -> Zeroizing<String> {
     // Shell single-quote escaping: close the quote, emit an escaped quote, reopen.
@@ -547,22 +718,12 @@ fn attach_askpass(
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), AppError> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
+    crate::private_fs::ensure_private_dir(dir)?;
     Ok(())
 }
 
-#[cfg_attr(not(unix), allow(unused_variables))]
 fn set_private_mode(file: &fs::File, mode: u32) -> Result<(), AppError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-    }
+    crate::private_fs::set_mode(file, mode)?;
     Ok(())
 }
 
@@ -572,6 +733,9 @@ fn write_secret_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), AppErro
     set_private_mode(&file, mode)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    drop(file);
+    // Windows has no modes: the DACL is the protection.
+    crate::private_fs::restrict_path(path)?;
     Ok(())
 }
 
@@ -579,7 +743,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     write_secret_file(path, bytes, 0o600)
 }
 
-#[cfg(test)]
+// The transport tests spawn POSIX shell stubs and inspect unix file modes.
+// Windows coverage for the portable paths lives in cross_platform_tests below.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -1025,5 +1191,192 @@ sleep 30
         let snap = manager.snapshot(&profile);
         assert_eq!(snap.phase, "closed");
         assert_eq!(manager.live_count(), 0);
+    }
+}
+
+/// Tests that run on every platform: no shell stubs, no unix file modes.
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+
+    fn sample_profile() -> Profile {
+        Profile {
+            id: "profile-1".into(),
+            label: "roadmap".into(),
+            host: "staging.example.edu".into(),
+            port: 2222,
+            user: "deploy".into(),
+            auth: AuthRef::Key {
+                key_id: "key-1".into(),
+            },
+            created_at: 0,
+            last_opened_at: None,
+        }
+    }
+
+    #[test]
+    fn unknown_profile_reports_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        assert_eq!(manager.snapshot(&sample_profile()).phase, "closed");
+    }
+
+    #[test]
+    fn a_bridge_without_its_key_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let error = manager.open(&sample_profile(), None, None).unwrap_err();
+        assert!(error.to_string().contains("key is missing"));
+    }
+
+    #[test]
+    fn a_spawn_failure_leaves_no_secret_in_the_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::for_test(dir.path(), dir.path().join("no-such-ssh"));
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-material\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert!(manager.open(&sample_profile(), Some(pem), None).is_err());
+
+        let workdir = dir.path().join("bridges").join(short_id("profile-1"));
+        assert!(
+            !workdir.join("identity").exists(),
+            "private key left on disk"
+        );
+        assert!(!workdir.join("askpass.sh").exists(), "askpass left on disk");
+    }
+
+    #[test]
+    fn snapshot_does_not_block_and_purge_respects_socket_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let profile = sample_profile();
+
+        fs::create_dir_all(&manager.socket_root).unwrap();
+        let leftover = manager.socket_root.join("leftover.sock");
+        fs::write(&leftover, b"").unwrap();
+        manager.purge_stale().unwrap();
+        assert!(
+            !leftover.exists(),
+            "purge_stale should clear self.socket_root"
+        );
+
+        let snap = manager.snapshot(&profile);
+        assert_eq!(snap.phase, "closed");
+        assert_eq!(manager.live_count(), 0);
+    }
+
+    #[test]
+    fn the_socket_root_stays_short_enough_for_a_uuid_profile() {
+        // Regression: the app data directory plus a full UUID produced a 117-byte
+        // control socket, and macOS rejects AF_UNIX paths of 104 bytes or more.
+        // Cygwin's AF_UNIX emulation has a comparable limit, so the bound holds
+        // on Windows too.
+        let root = short_socket_root();
+        let path = root.join(format!(
+            "{}.sock",
+            short_id("550e8400-e29b-41d4-a716-446655440000")
+        ));
+        assert!(
+            path.as_os_str().len() <= UNIX_SOCKET_LIMIT,
+            "control socket path is {} bytes: {}",
+            path.as_os_str().len(),
+            path.display()
+        );
+    }
+
+    #[test]
+    fn purge_stale_runs_when_the_owner_is_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        manager.purge_stale().unwrap();
+        let owner = dir.path().join("bridges.owner");
+        fs::write(&owner, std::process::id().to_string()).unwrap();
+        manager.purge_stale().unwrap();
+        // The owner file is rewritten, not left from the previous run.
+        let raw = fs::read_to_string(&owner).unwrap();
+        assert_eq!(raw.trim(), std::process::id().to_string());
+    }
+
+    #[test]
+    fn process_is_alive_sees_this_process() {
+        assert!(process_is_alive(std::process::id()));
+        assert!(!process_is_alive(u32::MAX));
+    }
+
+    #[test]
+    fn purge_stale_keeps_a_live_owners_bridges() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        manager.purge_stale().unwrap();
+        let marker = manager.root.join("marker");
+        fs::write(&marker, b"x").unwrap();
+
+        let mut child = long_lived_child();
+        fs::write(dir.path().join("bridges.owner"), child.id().to_string()).unwrap();
+        manager.purge_stale().unwrap();
+        assert!(
+            marker.exists(),
+            "purge must not wipe a live owner's bridges"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn long_lived_child() -> std::process::Child {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "ping -n 30 127.0.0.1 > NUL"])
+                .spawn()
+                .unwrap()
+        }
+        #[cfg(unix)]
+        {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_git_install_yields_its_msys_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("Git").join("cmd").join("git.exe");
+        fs::create_dir_all(git.parent().unwrap()).unwrap();
+        fs::write(&git, b"").unwrap();
+        let ssh = dir
+            .path()
+            .join("Git")
+            .join("usr")
+            .join("bin")
+            .join("ssh.exe");
+        fs::create_dir_all(ssh.parent().unwrap()).unwrap();
+        fs::write(&ssh, b"").unwrap();
+
+        let candidates = ssh_candidates(Some(git));
+        assert_eq!(candidates.first(), Some(&ssh));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_agent_command_quotes_the_ssh_path() {
+        let command = windows_agent_command(
+            Path::new("C:\\Program Files\\Git\\usr\\bin\\ssh.exe"),
+            Path::new("C:\\Temp\\socketkeeper\\a.sock"),
+            2222,
+            "deploy@staging.example.edu",
+        );
+        assert!(command.starts_with("& '"), "{command}");
+        assert!(
+            command.contains("'C:\\Program Files\\Git\\usr\\bin\\ssh.exe'"),
+            "{command}"
+        );
+        assert!(command.contains("-p 2222"), "{command}");
+        assert!(
+            command.contains("\"deploy@staging.example.edu\""),
+            "{command}"
+        );
     }
 }

@@ -533,12 +533,7 @@ fn unwrap_dek_slot(
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), AppError> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
+    crate::private_fs::ensure_private_dir(dir)?;
     Ok(())
 }
 
@@ -550,14 +545,13 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     {
         use std::io::Write;
         let mut file = fs::File::create(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
+        crate::private_fs::set_mode(&file, 0o600)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
+    // Windows has no modes: the DACL is the protection, and it travels with
+    // the file through the rename.
+    crate::private_fs::restrict_path(&tmp)?;
     fs::rename(&tmp, path)?;
     Ok(())
 }

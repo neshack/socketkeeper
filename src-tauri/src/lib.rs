@@ -4,6 +4,7 @@ mod crypto;
 mod error;
 mod keys;
 mod model;
+mod private_fs;
 mod vault;
 #[cfg(test)]
 mod verifier_regressions;

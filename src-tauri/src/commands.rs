@@ -365,10 +365,11 @@ pub fn mcp_config(state: State<'_, AppState>) -> McpInfo {
 }
 
 fn resolve_mcp_binary() -> (String, bool) {
+    let binary = format!("socketkeeper-mcp{}", std::env::consts::EXE_SUFFIX);
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("socketkeeper-mcp"));
+            candidates.push(dir.join(&binary));
         }
     }
     if let Some(workspace_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
@@ -377,14 +378,14 @@ fn resolve_mcp_binary() -> (String, bool) {
                 .join("mcp")
                 .join("target")
                 .join("release")
-                .join("socketkeeper-mcp"),
+                .join(&binary),
         );
         candidates.push(
             workspace_root
                 .join("mcp")
                 .join("target")
                 .join("debug")
-                .join("socketkeeper-mcp"),
+                .join(&binary),
         );
     }
     for candidate in &candidates {
@@ -395,7 +396,7 @@ fn resolve_mcp_binary() -> (String, bool) {
     let fallback = candidates
         .into_iter()
         .next()
-        .unwrap_or_else(|| PathBuf::from("socketkeeper-mcp"));
+        .unwrap_or_else(|| PathBuf::from(binary));
     (fallback.display().to_string(), false)
 }
 

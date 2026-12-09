@@ -180,11 +180,15 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("id");
             std::fs::write(&path, &parsed.record.openssh_pem).unwrap();
-            // ssh-keygen refuses to read a key anyone else can read.
+            // ssh-keygen refuses a key other users can read: a unix mode or a
+            // Windows ACL, depending on the platform.
+            #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             }
+            #[cfg(windows)]
+            crate::private_fs::restrict_windows(&path).unwrap();
             let output = std::process::Command::new("ssh-keygen")
                 .arg("-y")
                 .arg("-f")

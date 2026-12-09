@@ -39,33 +39,138 @@ struct Registry {
 
 pub struct Context {
     registry_path: PathBuf,
-    ssh: PathBuf,
+    ssh: Option<PathBuf>,
 }
 
 impl Context {
     pub fn new(registry_path: PathBuf, ssh: PathBuf) -> Self {
-        Self { registry_path, ssh }
+        Self {
+            registry_path,
+            ssh: Some(ssh),
+        }
     }
 
     fn from_env() -> Self {
         let registry = std::env::var("SOCKETKEEPER_REGISTRY")
             .map(PathBuf::from)
             .unwrap_or_else(|_| default_registry_path());
-        let ssh = std::env::var("SOCKETKEEPER_SSH")
+        let ssh = std::env::var_os("SOCKETKEEPER_SSH")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("ssh"));
-        Self::new(registry, ssh)
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(default_ssh);
+        Self {
+            registry_path: registry,
+            ssh,
+        }
+    }
+
+    /// The ssh that can use a control socket. On Windows that is the MSYS
+    /// OpenSSH from Git for Windows; see `default_ssh`.
+    fn ssh(&self) -> Result<&Path, String> {
+        self.ssh.as_deref().ok_or_else(|| {
+            "Git for Windows is required on Windows: only its ssh supports ControlMaster. \
+             Install it from git-scm.com or set SOCKETKEEPER_SSH."
+                .to_string()
+        })
     }
 }
 
+/// Matches Tauri's app data directory on each platform, so the MCP reads the
+/// same registry the app publishes.
 fn default_registry_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("com.socketkeeper.app")
-        .join("bridges.json")
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("com.socketkeeper.app")
+            .join("bridges.json")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        base.join("com.socketkeeper.app").join("bridges.json")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            })
+            .unwrap_or_default();
+        base.join("com.socketkeeper.app").join("bridges.json")
+    }
 }
+
+fn default_ssh() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        resolve_windows_ssh()
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from("ssh"))
+    }
+}
+
+#[cfg(windows)]
+fn resolve_windows_ssh() -> Option<PathBuf> {
+    ssh_candidates(find_on_path("git.exe"))
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// The MSYS ssh inside a Git for Windows install, most specific location
+/// first. Kept in sync with the app's resolver in `src-tauri/src/bridge.rs`.
+#[cfg(windows)]
+fn ssh_candidates(git_in_path: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(root) = git_in_path
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    {
+        candidates.push(root.join("usr").join("bin").join("ssh.exe"));
+    }
+    for root in ["C:\\Program Files\\Git", "C:\\Program Files (x86)\\Git"] {
+        candidates.push(PathBuf::from(root).join("usr").join("bin").join("ssh.exe"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local)
+                .join("Programs")
+                .join("Git")
+                .join("usr")
+                .join("bin")
+                .join("ssh.exe"),
+        );
+    }
+    candidates
+}
+
+#[cfg(windows)]
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// A GUI-spawned console program must not flash a console window.
+#[cfg(windows)]
+fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_command: &mut Command) {}
 
 fn main() {
     let context = Context::from_env();
@@ -305,7 +410,8 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
     let out = create_private(&out_path).map_err(|_| "Could not capture output.".to_string())?;
     let err = create_private(&err_path).map_err(|_| "Could not capture output.".to_string())?;
 
-    let mut child = match Command::new(&context.ssh)
+    let mut ssh_command = Command::new(context.ssh()?);
+    ssh_command
         .arg("-S")
         .arg(&bridge.socket_path)
         .arg("-p")
@@ -316,9 +422,9 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
-        .stderr(Stdio::from(err))
-        .spawn()
-    {
+        .stderr(Stdio::from(err));
+    hide_console(&mut ssh_command);
+    let mut child = match ssh_command.spawn() {
         Ok(child) => child,
         Err(error) => {
             let _ = fs::remove_dir_all(&scratch);
@@ -417,7 +523,6 @@ fn read_capped(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn fixture(registry: Option<&str>, live_socket: bool) -> (tempfile::TempDir, Context) {
         let dir = tempfile::tempdir().unwrap();
@@ -427,15 +532,18 @@ mod tests {
         }
         let registry_path = dir.path().join("bridges.json");
         if let Some(body) = registry {
-            fs::write(
-                &registry_path,
-                body.replace("SOCKET", &socket.display().to_string()),
-            )
-            .unwrap();
+            // JSON-escape the path: a Windows path is full of backslashes and
+            // would otherwise produce an invalid JSON document.
+            let socket_json = serde_json::to_string(&socket.display().to_string()).unwrap();
+            fs::write(&registry_path, body.replace("\"SOCKET\"", &socket_json)).unwrap();
         }
         let ssh = dir.path().join("ssh-stub");
         fs::write(&ssh, "#!/bin/sh\necho \"ran: $*\"\nexit 0\n").unwrap();
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         (dir, Context::new(registry_path, ssh))
     }
 
@@ -552,6 +660,8 @@ mod tests {
         assert!(text.contains("is closed"));
     }
 
+    // Spawning the sh stub needs a unix shell.
+    #[cfg(unix)]
     #[test]
     fn run_executes_over_the_given_socket() {
         let (_dir, context) = fixture(Some(REGISTRY), true);
@@ -582,5 +692,23 @@ mod tests {
         let (_dir, context) = fixture(None, false);
         let response = handle_line("{nope", &context).unwrap();
         assert_eq!(response["error"]["code"], -32700);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_default_registry_lives_where_the_app_publishes_it() {
+        let path = default_registry_path();
+        assert!(
+            path.ends_with(Path::new("com.socketkeeper.app").join("bridges.json")),
+            "{}",
+            path.display()
+        );
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            assert!(
+                path.starts_with(PathBuf::from(appdata)),
+                "{}",
+                path.display()
+            );
+        }
     }
 }
