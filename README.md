@@ -1,7 +1,8 @@
 # Socketkeeper
 
-A macOS desktop app that turns an authenticated SSH session into a named, revocable socket an
-agent can use — without the agent ever holding a password, a private key, or a passphrase.
+A desktop app for macOS and Windows that turns an authenticated SSH session into a named,
+revocable socket an agent can use — without the agent ever holding a password, a private key, or a
+passphrase.
 
 ## The idea
 
@@ -55,8 +56,10 @@ there is no server, no account, and no escrow.
 - It does not proxy, inspect, or log the agent's commands. The app grants transport; what happens
   over the socket is between the agent and the server.
 - It does not hide the mechanism. The socket path is the credential, and the interface says so.
-- It does not claim Windows or Linux support yet. The architecture is portable, but only macOS is
-  built and verified.
+- It does not claim Linux support yet. macOS and Windows x64 are built and verified; on Windows
+  the bridge transport needs the MSYS OpenSSH that ships with Git for Windows, because the native
+  Win32 OpenSSH cannot multiplex a ControlMaster. The app, the vault and the MCP server run
+  natively on Windows.
 
 ## Agents: the MCP server
 
@@ -96,7 +99,10 @@ npm run build          # typecheck + frontend bundle
 npm run tauri build    # .app bundle
 ```
 
-Requires Rust 1.90+, Node 20+, and the system OpenSSH client.
+Requires Rust 1.90+, Node 20+, and the system OpenSSH client. On Windows, bridges additionally
+require [Git for Windows](https://git-scm.com/download/win) (its `usr\bin\ssh.exe` is the only
+OpenSSH there that supports ControlMaster); set `SOCKETKEEPER_SSH` to point at a different one.
+`npm run tauri build` produces the `.msi` and NSIS `.exe` installers on Windows.
 
 ## License
 

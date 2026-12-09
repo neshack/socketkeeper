@@ -24,7 +24,7 @@ The credential never leaves the human's side. The app holds the vault, establish
 
 ## Operating Context
 
-macOS desktop, long working sessions, the operator alternating between a terminal, an AI agent session, and this app. The servers are real staging or production machines, frequently on a non-standard SSH port, frequently protected by PuTTY-era `.ppk` keys with passphrases, a format OpenSSH cannot read. Institutional networks often expose the same host as a subdomain, a public IP, and an internal address that only resolves from inside.
+macOS and Windows desktop, long working sessions, the operator alternating between a terminal, an AI agent session, and this app. The servers are real staging or production machines, frequently on a non-standard SSH port, frequently protected by PuTTY-era `.ppk` keys with passphrases, a format OpenSSH cannot read. Institutional networks often expose the same host as a subdomain, a public IP, and an internal address that only resolves from inside.
 
 ## Capabilities and Constraints
 
@@ -40,14 +40,14 @@ Confirmed:
 
 Constraints:
 
-- macOS only in v1. Windows and Linux are designed for but unverified.
+- macOS and Windows x64 are supported. On Windows the bridge transport requires the MSYS OpenSSH from Git for Windows, because native Win32 OpenSSH has no ControlMaster; Linux is designed for but unverified.
 - Transport depends on the system `ssh` (OpenSSH). ControlMaster is an OpenSSH feature; the app does not reimplement SSH.
 - The app does not proxy or inspect agent commands. It grants transport and says so plainly.
 
 Open decisions:
 
 - Whether audit logging can ever exceed bridge lifecycle, given commands are not proxied.
-- Whether Windows and Linux ship with a verified package.
+- Whether Linux ships with a verified package.
 
 ## Brand Commitments
 

@@ -8,9 +8,9 @@ Start here, then read in this order:
 
 ## What this is
 
-A macOS desktop app (Tauri v2 + React/TypeScript) that turns one authenticated SSH session into a
-narrow, named, instantly revocable socket an agent can use. The agent never receives a password, a
-private key, or a passphrase — it receives a socket path.
+A desktop app for macOS and Windows (Tauri v2 + React/TypeScript) that turns one authenticated SSH
+session into a narrow, named, instantly revocable socket an agent can use. The agent never receives
+a password, a private key, or a passphrase — it receives a socket path.
 
 A separate stdio MCP server (`mcp/`) lets an agent list and use the bridges the human already
 opened, so an agent can connect directly instead of being handed a shell command.
@@ -60,10 +60,13 @@ npm run tauri dev            # app with hot reload
 npm run build                # tsc -b + vite build
 npm run tauri build          # .app and .dmg (see traps below)
 
-cargo test --manifest-path src-tauri/Cargo.toml    # 57 tests
-cargo test --manifest-path mcp/Cargo.toml          # 12 tests
+cargo test --manifest-path src-tauri/Cargo.toml    # app suite (unix transport tests are gated off on Windows)
+cargo test --manifest-path mcp/Cargo.toml          # 12 tests (one spawn test is unix-only)
 npm run mcp:build            # release MCP binary
 ```
+
+On Windows the same commands work from PowerShell; `npm run tauri build` produces the `.msi` and
+NSIS `.exe` installers.
 
 Design iteration without a Rust build: `npm run dev`, then open
 `http://localhost:5173/?mock=1`. States: `?mock=absent` (create vault), `?mock=locked` (unlock & recovery),
@@ -93,15 +96,18 @@ Headless screenshots at the shipping size:
 
 ## Current state
 
-**Done and verified:** vault v2 envelope encryption (create/unlock/recover/change-password/rotate-recovery-key, Argon2id + XChaCha20-Poly1305, transparent v1→v2 upgrade), PPK v2/v3 import including encrypted keys, profile store with optional password beside key, non-blocking ControlMaster bridge lifecycle with revocation and kill switch, Spanish dual-theme UI (`light`/`dark`/`system`) with collapsible rail/panels, Vault Settings, high-voltage animated LockChamber, and the MCP server. Both suites green (57 + 12 tests), `oxlint` and `vite build` clean.
+**Done and verified:** vault v2 envelope encryption (create/unlock/recover/change-password/rotate-recovery-key, Argon2id + XChaCha20-Poly1305, transparent v1→v2 upgrade), PPK v2/v3 import including encrypted keys, profile store with optional password beside key, non-blocking ControlMaster bridge lifecycle with revocation and kill switch, Spanish dual-theme UI (`light`/`dark`/`system`) with collapsible rail/panels, Vault Settings, high-voltage animated LockChamber, and the MCP server. Both suites green on macOS and on Windows (12 MCP tests; the app suite gates its unix-only transport tests on Windows), `oxlint` and `vite build` clean.
 
 **Pending:**
 
-- Windows and Linux are designed-for but never built. On Windows the delicate part is ControlMaster
-  over the system OpenSSH.
+- Linux is designed-for but never built.
 - Local port forwarding for exploring a web app over an existing session. Deferred, not designed.
 - Classic PEM/PKCS#1 keys are refused with an explicit message rather than parsed. Supporting them
   means a PKCS#8 path through `ssh-key`.
+
+macOS and Windows x64 are built: `npm run tauri build` produces a macOS `.app`/`.dmg` and a Windows
+`.msi`/NSIS `.exe`. The Windows bridge transport needs Git for Windows' MSYS OpenSSH (see the traps
+below).
 
 ## Traps already paid for
 
@@ -120,6 +126,17 @@ Headless screenshots at the shipping size:
   touch `socket_path_for` or `short_socket_root`, keep the regression test green.
 - **The askpass helper must be executable.** `ssh` `exec()`s it; 0600 makes password auth fail with
   `Permission denied`. It is written 0700, while the identity file stays 0600.
+- **Native Windows ssh cannot multiplex.** `C:\Windows\System32\OpenSSH\ssh.exe` fails a
+  ControlMaster with `getsockname failed: Not a socket`; only the MSYS OpenSSH from Git for Windows
+  (`usr\bin\ssh.exe`) implements it. `resolve_windows_ssh` finds it, `SOCKETKEEPER_SSH` overrides it,
+  and the copyable agent command must name the full path: `ssh` in PowerShell is the native one.
+- **Windows privacy is a DACL, not a mode.** `private_fs` restricts secret-bearing paths with
+  `icacls`, granted to the current user's SID from `whoami /user`; account names can fail to
+  resolve (an Azure AD name did). `ssh-keygen` on Windows enforces that DACL, so any test that
+  hands it a key must harden the file first.
+- **A Windows path inside a JSON fixture is invalid JSON.** Backslashes are escapes; the MCP
+  registry test failed four portable assertions until the socket path was JSON-encoded before
+  substitution.
 - **The bridge tests use a stub that only creates a regular file.** That is enough for the state
   machine and not enough for the OS: a real socket bind is a separate check, and the path-length
   test exists because the stub hid a fatal bug for an entire build.
