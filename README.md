@@ -89,6 +89,71 @@ cargo build --release --manifest-path mcp/Cargo.toml
 Two environment variables exist for testing and unusual layouts: `SOCKETKEEPER_REGISTRY` points at
 a different registry file, and `SOCKETKEEPER_SSH` at a different `ssh` binary.
 
+`SOCKETKEEPER_DATA_DIR` points both the app and this server at a portable data directory:
+the registry is read from `<dir>/bridges.json` instead of the platform app-data directory
+(`SOCKETKEEPER_REGISTRY` still wins when set). Unset, empty, or whitespace-only values keep
+the platform default.
+
+### Guest relay (bridge inside a VM)
+
+When the bridge master lives inside a Windows guest VM, the portable `socketkeeper-guest`
+watcher runs in the guest and publishes a relay registry into a shared folder. Point the MCP
+server at that folder with `SOCKETKEEPER_RELAY_DIR` and the guest bridges appear in
+`list_bridges` like any other bridge; `run_command` reaches them through the shared folder
+instead of a local socket:
+
+```json
+{
+  "mcpServers": {
+    "socketkeeper": {
+      "command": "/absolute/path/to/socketkeeper/mcp/target/release/socketkeeper-mcp",
+      "env": {
+        "SOCKETKEEPER_DATA_DIR": "D:\\Portable\\Socketkeeper",
+        "SOCKETKEEPER_RELAY_DIR": "\\\\vmware-host\\Shared Folders\\socketkeeper-relay"
+      }
+    }
+  }
+}
+```
+
+Only fresh relay publications (within 10 seconds) are listed, and closing the bridge in the
+guest makes the next call fail closed. Secrets never enter the shared folder: requests and
+results carry only the command and its output.
+
+Inside the guest, copy the portable folder to a local disk, unlock the vault there, open the
+bridge, then launch the watcher by hand:
+
+```powershell
+.\socketkeeper-guest.exe `
+  --relay-dir "\\vmware-host\Shared Folders\socketkeeper-relay" `
+  --registry "$env:APPDATA\com.socketkeeper.app\bridges.json"
+```
+
+Pass `--registry "<data dir>\bridges.json"` instead when the guest app runs with
+`SOCKETKEEPER_DATA_DIR`. The watcher republishes the guest bridge list every two seconds and
+fails closed as soon as the guest registry disappears, so restarting the guest app revokes
+host access until a bridge is opened again.
+
+The `portable/Socketkeeper` folder is assembled from three builds; refresh it after changing
+the app, the client, or the watcher:
+
+```powershell
+npm run tauri build -- --no-bundle
+cargo build --release --manifest-path src-tauri/Cargo.toml --bin socketkeeper-ssh --bin socketkeeper-guest
+cargo build --release --manifest-path mcp/Cargo.toml
+```
+
+Copy `src-tauri\target\release\socketkeeper.exe`, `socketkeeper-ssh.exe`,
+`socketkeeper-guest.exe`, and `mcp\target\release\socketkeeper-mcp.exe` into it. A plain
+`cargo build --release` is not enough for the app binary: the Tauri CLI is what selects the
+production context.
+
+## Documentation
+
+- [Runbook](docs/RUNBOOK.md) — visual step-by-step for the direct scenario and the VMware guest-relay scenario, with verification checklists and troubleshooting.
+- [Architecture and operations](docs/ARCHITECTURE-AND-OPERATIONS.md) — vault cryptography, bridge transports, MCP contract, guest-relay wire protocol, portable mode, and the platform support matrix.
+- Editable diagram source: [docs/diagrams/runbook-vm-scenarios.drawio](docs/diagrams/runbook-vm-scenarios.drawio).
+
 ## Development
 
 ```bash
