@@ -1,5 +1,7 @@
 # Socketkeeper
 
+**Español:** [README.es.md](README.es.md)
+
 A desktop app for macOS and Windows that turns an authenticated SSH session into a named,
 revocable socket an agent can use — without the agent ever holding a password, a private key, or a
 passphrase.
@@ -153,6 +155,8 @@ production context.
 - [Runbook](docs/RUNBOOK.md) — visual step-by-step for the direct scenario and the VMware guest-relay scenario, with verification checklists and troubleshooting.
 - [Architecture and operations](docs/ARCHITECTURE-AND-OPERATIONS.md) — vault cryptography, bridge transports, MCP contract, guest-relay wire protocol, portable mode, and the platform support matrix.
 - Editable diagram source: [docs/diagrams/runbook-vm-scenarios.drawio](docs/diagrams/runbook-vm-scenarios.drawio).
+- Versiones en español: [README.es.md](README.es.md), [docs/RUNBOOK.es.md](docs/RUNBOOK.es.md),
+  [docs/ARCHITECTURE-AND-OPERATIONS.es.md](docs/ARCHITECTURE-AND-OPERATIONS.es.md).
 
 ## Development
 

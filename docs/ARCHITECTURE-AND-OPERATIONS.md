@@ -1,5 +1,7 @@
 # Socketkeeper — detailed documentation
 
+**Español:** [ARCHITECTURE-AND-OPERATIONS.es.md](ARCHITECTURE-AND-OPERATIONS.es.md)
+
 Socketkeeper turns one authenticated SSH session into a narrow, named, instantly revocable
 endpoint an agent can use, without the agent ever holding a password, a private key, or a
 passphrase. Operator-facing steps live in the [Runbook](RUNBOOK.md); this document explains

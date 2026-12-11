@@ -1,5 +1,7 @@
 # Socketkeeper Runbook
 
+**Español:** [RUNBOOK.es.md](RUNBOOK.es.md)
+
 **One idea to remember:** the human opens and owns every bridge. The agent only ever receives a
 door (a socket, a named pipe, or a relay entry) — never a key, a password, or a passphrase.
 Closing the bridge destroys the door, so anything the agent copied stops working.
