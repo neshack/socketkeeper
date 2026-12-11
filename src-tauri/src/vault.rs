@@ -9,7 +9,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{self, KdfParams};
 use crate::error::AppError;
-use crate::model::{KeyRecord, Profile, VaultCreated, VaultStatus};
+use crate::model::{KeyRecord, Profile, SecretRecord, VaultCreated, VaultStatus};
 
 const VAULT_VERSION_V1: u32 = 1;
 const VAULT_VERSION_V2: u32 = 2;
@@ -83,6 +83,11 @@ pub struct Store {
     pub keys: Vec<KeyRecord>,
     #[serde(default)]
     pub passwords: BTreeMap<String, String>,
+    /// Reusable named secrets. `serde(default)` keeps a vault written before
+    /// this field existed readable: it loads with an empty list and is
+    /// re-saved with the field on the next mutation.
+    #[serde(default)]
+    pub secrets: Vec<SecretRecord>,
 }
 
 impl Store {
@@ -96,9 +101,13 @@ impl Store {
         for key in self.keys.iter_mut() {
             key.openssh_pem.zeroize();
         }
+        for secret in self.secrets.iter_mut() {
+            secret.value.zeroize();
+        }
         self.profiles.clear();
         self.keys.clear();
         self.passwords.clear();
+        self.secrets.clear();
     }
 }
 
@@ -626,6 +635,48 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_secret_survives_lock_and_unlock() {
+        let (_dir, vault) = temp_vault();
+        vault.create_with_params("super-secret", fast()).unwrap();
+        let id = vault
+            .with_store_mut(|store| {
+                let record = SecretRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    label: "deploy".into(),
+                    value: "reusable-value".into(),
+                    created_at: 7,
+                };
+                let id = record.id.clone();
+                store.secrets.push(record);
+                Ok(id)
+            })
+            .unwrap();
+
+        vault.lock().unwrap();
+        vault.unlock("super-secret").unwrap();
+        vault
+            .with_store(|store| {
+                assert_eq!(store.secrets.len(), 1);
+                assert_eq!(store.secrets[0].id, id);
+                assert_eq!(store.secrets[0].value, "reusable-value");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_store_written_before_secrets_loads_with_an_empty_list() {
+        let mut disk = serde_json::to_value(Store::default()).unwrap();
+        disk.as_object_mut().unwrap().remove("secrets");
+        assert!(
+            disk.get("secrets").is_none(),
+            "the fixture must really lack the field"
+        );
+        let loaded: Store = serde_json::from_value(disk).unwrap();
+        assert!(loaded.secrets.is_empty());
+    }
+
+    #[test]
     fn vault_file_never_contains_plaintext() {
         let (_dir, vault) = temp_vault();
         vault.create_with_params("super-secret", fast()).unwrap();
@@ -635,6 +686,12 @@ mod tests {
                 store
                     .passwords
                     .insert("p1".into(), "MARKER-PASSWORD-VALUE".into());
+                store.secrets.push(SecretRecord {
+                    id: "s1".into(),
+                    label: "deploy".into(),
+                    value: "MARKER-SECRET-VALUE".into(),
+                    created_at: 0,
+                });
                 Ok(())
             })
             .unwrap();
@@ -642,6 +699,7 @@ mod tests {
         let text = String::from_utf8_lossy(&raw);
         assert!(!text.contains("MARKER-PROFILE-LABEL"));
         assert!(!text.contains("MARKER-PASSWORD-VALUE"));
+        assert!(!text.contains("MARKER-SECRET-VALUE"));
         assert!(!text.contains("192.0.2.10"));
     }
 

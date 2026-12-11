@@ -1,13 +1,17 @@
 import { useState, type RefObject } from "react";
 import { modKey } from "../lib/platform";
-import type { BridgePhase, KeySummary, Profile } from "../lib/types";
+import type { BridgePhase, KeySummary, Profile, SecretSummary } from "../lib/types";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { Icon } from "./Icon";
+import { SecretsSection } from "./SecretsSection";
 
 interface RailProps {
   profiles: Profile[];
   keys: KeySummary[];
+  secrets: SecretSummary[];
   selectedId: string | null;
+  selectedSecretId: string | null;
+  secretError: string | null;
   phases: Record<string, BridgePhase>;
   liveCount: number;
   keyUsage: Record<string, number>;
@@ -19,6 +23,9 @@ interface RailProps {
   onNewProfile: () => void;
   onImportKey: () => void;
   onDeleteKey: (id: string) => void;
+  onSelectSecret: (id: string) => void;
+  onNewSecret: () => void;
+  onDeleteSecret: (secret: SecretSummary) => void;
 }
 
 function shortFingerprint(fingerprint: string): string {
@@ -54,7 +61,10 @@ function initials(label: string): string {
 export function Rail({
   profiles,
   keys,
+  secrets,
   selectedId,
+  selectedSecretId,
+  secretError,
   phases,
   liveCount,
   keyUsage,
@@ -66,6 +76,9 @@ export function Rail({
   onNewProfile,
   onImportKey,
   onDeleteKey,
+  onSelectSecret,
+  onNewSecret,
+  onDeleteSecret,
 }: RailProps) {
   const [profilesOpen, setProfilesOpen] = useState(() =>
     readBoolPref("sk.panel.railProfiles", true),
@@ -250,6 +263,17 @@ export function Rail({
               );
             })}
           </CollapsiblePanel>
+        </div>
+
+        <div className="rail-section">
+          <SecretsSection
+            secrets={secrets}
+            selectedId={selectedSecretId}
+            error={secretError}
+            onSelect={onSelectSecret}
+            onNew={onNewSecret}
+            onDelete={onDeleteSecret}
+          />
         </div>
       </div>
 

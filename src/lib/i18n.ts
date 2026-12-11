@@ -44,6 +44,18 @@ export function translateError(raw: string): string {
     "bridge state is unavailable": "El estado del puente no está disponible.",
     "this system's socket path limit is too small for a bridge":
       "La ruta del socket excede el límite permitido por el sistema.",
+    "this profile has no stored password to use; type one instead":
+      "Este perfil no tiene contraseña guardada; escribe una para este envío.",
+    "a value is required to approve": "Escribe el valor antes de permitir el envío.",
+    "the secret request expired": "La solicitud del secreto expiró antes de que respondieras.",
+    "the secret request is no longer pending": "La solicitud del secreto ya no está pendiente.",
+    "the secret label is required": "La etiqueta del secreto es obligatoria.",
+    "the secret value is required": "El valor del secreto es obligatorio.",
+    "the secret is no longer stored": "El secreto ya no está guardado.",
+    "file error: the command log could not be read":
+      "No se pudo leer el registro de actividad.",
+    "file error: the command log could not be cleared":
+      "No se pudo limpiar el registro de actividad.",
   };
 
   const trimmed = raw.trim();

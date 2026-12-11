@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, errorText } from "./lib/api";
+import { listen } from "@tauri-apps/api/event";
+import { api, errorText, isMockTransport, SECRET_REQUEST_EVENT } from "./lib/api";
 import { modKey } from "./lib/platform";
 import type {
   AutoLockMinutes,
@@ -9,9 +10,14 @@ import type {
   McpInfo,
   Profile,
   ProfileInput,
+  SecretRequest,
+  SecretRequestAction,
+  SecretSource,
+  SecretSummary,
   ThemePreference,
   VaultStatus,
 } from "./lib/types";
+import { ActivityPanel } from "./components/ActivityPanel";
 import { BridgeDetail } from "./components/BridgeDetail";
 import { Icon } from "./components/Icon";
 import { KeyDialog } from "./components/KeyDialog";
@@ -19,6 +25,8 @@ import { LockChamber } from "./components/LockChamber";
 import { LockScreen } from "./components/LockScreen";
 import { ProfileDialog } from "./components/ProfileDialog";
 import { Rail } from "./components/Rail";
+import { SecretDialog, SecretDetail } from "./components/SecretsSection";
+import { SecretPromptDialog } from "./components/SecretPromptDialog";
 import { SettingsDialog } from "./components/SettingsDialog";
 
 const POLL_MS = 5000;
@@ -26,6 +34,7 @@ const POLL_MS = 5000;
 type Dialog =
   | { kind: "profile"; profile: Profile | null }
   | { kind: "key" }
+  | { kind: "secret" }
   | { kind: "settings" }
   | null;
 
@@ -84,9 +93,11 @@ export default function App() {
   const [pendingRecoveryKey, setPendingRecoveryKey] = useState<string | null>(null);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [keys, setKeys] = useState<KeySummary[]>([]);
+  const [secrets, setSecrets] = useState<SecretSummary[]>([]);
   const [bridges, setBridges] = useState<Record<string, BridgeSnapshot>>({});
   const [mcpInfo, setMcpInfo] = useState<McpInfo | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedSecretId, setSelectedSecretId] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
 
   const [theme, setTheme] = useState<ThemePreference>(readThemePref);
@@ -101,11 +112,22 @@ export default function App() {
   const [bridgeBusy, setBridgeBusy] = useState<string | null>(null);
   const [killAllBusy, setKillAllBusy] = useState(false);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
+  const [secretListBusy, setSecretListBusy] = useState(false);
+  const [secretListError, setSecretListError] = useState<string | null>(null);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [secretRequest, setSecretRequest] = useState<SecretRequest | null>(null);
+  const [secretBusy, setSecretBusy] = useState(false);
+  const [secretError, setSecretError] = useState<string | null>(null);
 
   const idleRef = useRef<number>(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const secretIdRef = useRef<string | null>(null);
 
   const unlocked = status?.state === "unlocked" && pendingRecoveryKey === null;
+
+  useEffect(() => {
+    secretIdRef.current = secretRequest?.id ?? null;
+  }, [secretRequest]);
 
   // Aplicar tema efectivo al documento raíz
   useEffect(() => {
@@ -157,11 +179,44 @@ export default function App() {
     });
   }, []);
 
+  const refreshSecrets = useCallback(async () => {
+    try {
+      setSecrets(await api.listSecrets());
+      setSecretListError(null);
+    } catch (error) {
+      setSecrets([]);
+      setSecretListError(errorText(error));
+    }
+  }, []);
+
   useEffect(() => {
     api
       .vaultStatus()
       .then(setStatus)
       .catch(() => setStatus(null));
+  }, []);
+
+  // Una sola suscripción al evento de secretos. Si llegan varias solicitudes,
+  // la más reciente reemplaza a la anterior: el diálogo solo muestra una.
+  useEffect(() => {
+    if (isMockTransport) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    listen<SecretRequest>(SECRET_REQUEST_EVENT, (event) => {
+      if (cancelled) return;
+      setSecretRequest(event.payload);
+      setSecretError(null);
+      setSecretBusy(false);
+    })
+      .then((dispose) => {
+        if (cancelled) dispose();
+        else unlisten = dispose;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -186,6 +241,28 @@ export default function App() {
       })
       .catch((error) => {
         if (!cancelled) setBridgeError(errorText(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [unlocked]);
+
+  // Los secretos reutilizables viven aparte: si la lista falla (bóveda
+  // bloqueada en una carrera), el resto del espacio de trabajo sigue cargando.
+  useEffect(() => {
+    if (!unlocked) return;
+    let cancelled = false;
+    api
+      .listSecrets()
+      .then((list) => {
+        if (cancelled) return;
+        setSecrets(list);
+        setSecretListError(null);
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setSecrets([]);
+        setSecretListError(errorText(error));
       });
     return () => {
       cancelled = true;
@@ -223,9 +300,15 @@ export default function App() {
             setPendingRecoveryKey(null);
             setProfiles([]);
             setKeys([]);
+            setSecrets([]);
+            setSelectedSecretId(null);
+            setSecretListError(null);
             setBridges({});
             setMcpInfo(null);
             setDialog(null);
+            setActivityOpen(false);
+            setSecretRequest(null);
+            setSecretError(null);
           })
           .catch(() => undefined);
       }
@@ -242,9 +325,15 @@ export default function App() {
       setPendingRecoveryKey(null);
       setProfiles([]);
       setKeys([]);
+      setSecrets([]);
+      setSelectedSecretId(null);
+      setSecretListError(null);
       setBridges({});
       setMcpInfo(null);
       setDialog(null);
+      setActivityOpen(false);
+      setSecretRequest(null);
+      setSecretError(null);
     } catch (error) {
       setBridgeError(errorText(error));
     }
@@ -430,9 +519,76 @@ export default function App() {
     }
   }
 
+  async function handleSaveSecret(label: string, value: string) {
+    setDialogBusy(true);
+    setDialogError(null);
+    try {
+      const saved = await api.saveSecret(label, value);
+      await refreshSecrets();
+      setSelectedSecretId(saved.id);
+      setDialog(null);
+    } catch (error) {
+      setDialogError(errorText(error));
+    } finally {
+      setDialogBusy(false);
+    }
+  }
+
+  async function handleDeleteSecret(secret: SecretSummary) {
+    if (
+      !window.confirm(
+        `¿Eliminar el secreto «${secret.label}»? Se borrará de la bóveda y no se puede deshacer.`,
+      )
+    ) {
+      return;
+    }
+    setSecretListBusy(true);
+    setSecretListError(null);
+    try {
+      await api.deleteSecret(secret.id);
+      setSelectedSecretId((current) => (current === secret.id ? null : current));
+      await refreshSecrets();
+    } catch (error) {
+      setSecretListError(errorText(error));
+    } finally {
+      setSecretListBusy(false);
+    }
+  }
+
+  async function handleAnswerSecret(
+    action: SecretRequestAction,
+    source: SecretSource,
+    value?: string,
+  ) {
+    if (!secretRequest || secretBusy) return;
+    const requestId = secretRequest.id;
+    setSecretBusy(true);
+    setSecretError(null);
+    try {
+      await api.answerSecretRequest(requestId, action, source, value);
+      setSecretRequest((current) => (current?.id === requestId ? null : current));
+    } catch (error) {
+      // Si la solicitud ya expiró o fue reemplazada, el error no le pertenece.
+      if (secretIdRef.current === requestId) setSecretError(errorText(error));
+    } finally {
+      setSecretBusy(false);
+    }
+  }
+
+  const handleSecretExpired = useCallback(() => {
+    setSecretRequest(null);
+    setSecretBusy(false);
+    setSecretError(null);
+  }, []);
+
   const selected = useMemo(
     () => profiles.find((profile) => profile.id === selectedId) ?? null,
     [profiles, selectedId],
+  );
+
+  const selectedSecret = useMemo(
+    () => secrets.find((secret) => secret.id === selectedSecretId) ?? null,
+    [secrets, selectedSecretId],
   );
 
   const phases = useMemo(() => {
@@ -537,6 +693,16 @@ export default function App() {
               Revocar todos ({usage})
             </button>
           )}
+          <button
+            type="button"
+            className="icon-btn"
+            title="Actividad"
+            aria-pressed={activityOpen}
+            onClick={() => setActivityOpen((prev) => !prev)}
+          >
+            <Icon name="activity" size={14} />
+            <span>Actividad</span>
+          </button>
           <button type="button" className="icon-btn" title={themeTitle} onClick={cycleTheme}>
             <Icon name={themeIcon} size={14} />
           </button>
@@ -573,7 +739,10 @@ export default function App() {
         <Rail
           profiles={profiles}
           keys={keys}
+          secrets={secrets}
           selectedId={selectedId}
+          selectedSecretId={selectedSecretId}
+          secretError={secretListError}
           phases={phases}
           liveCount={usage}
           keyUsage={keyUsage}
@@ -583,6 +752,8 @@ export default function App() {
           onSearchChange={setSearchQuery}
           onSelect={(id) => {
             setBridgeError(null);
+            setSecretListError(null);
+            setSelectedSecretId(null);
             setSelectedId(id);
           }}
           onNewProfile={() => {
@@ -594,10 +765,28 @@ export default function App() {
             setDialog({ kind: "key" });
           }}
           onDeleteKey={handleDeleteKey}
+          onSelectSecret={(id) => {
+            setBridgeError(null);
+            setSecretListError(null);
+            setSelectedSecretId(id);
+          }}
+          onNewSecret={() => {
+            setDialogError(null);
+            setDialog({ kind: "secret" });
+          }}
+          onDeleteSecret={handleDeleteSecret}
         />
 
         <main className="chart">
-          {selected && selectedBridge ? (
+          {selectedSecret ? (
+            <SecretDetail
+              key={selectedSecret.id}
+              secret={selectedSecret}
+              busy={secretListBusy}
+              error={secretListError}
+              onDelete={handleDeleteSecret}
+            />
+          ) : selected && selectedBridge ? (
             <BridgeDetail
               profile={selected}
               keyRecord={selectedKey}
@@ -669,6 +858,15 @@ export default function App() {
         />
       )}
 
+      {dialog?.kind === "secret" && (
+        <SecretDialog
+          busy={dialogBusy}
+          error={dialogError}
+          onCancel={() => setDialog(null)}
+          onSave={handleSaveSecret}
+        />
+      )}
+
       {dialog?.kind === "settings" && (
         <SettingsDialog
           status={status}
@@ -686,6 +884,21 @@ export default function App() {
             return key;
           }}
           onClose={() => setDialog(null)}
+        />
+      )}
+
+      {activityOpen && (
+        <ActivityPanel open={activityOpen} onClose={() => setActivityOpen(false)} />
+      )}
+
+      {secretRequest && (
+        <SecretPromptDialog
+          key={secretRequest.id}
+          request={secretRequest}
+          busy={secretBusy}
+          error={secretError}
+          onAnswer={handleAnswerSecret}
+          onExpire={handleSecretExpired}
         />
       )}
     </div>

@@ -103,6 +103,50 @@ impl From<&KeyRecord> for KeySummary {
     }
 }
 
+/// A reusable secret as persisted inside the encrypted vault. `value` is
+/// secret and must never cross the IPC boundary; commands return
+/// `SecretSummary` instead.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretRecord {
+    pub id: String,
+    pub label: String,
+    pub value: String,
+    pub created_at: i64,
+}
+
+/// Redacted on purpose: a derived `Debug` would print the secret into any
+/// future log or panic message that formats the record.
+impl std::fmt::Debug for SecretRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SecretRecord")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("value", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretSummary {
+    pub id: String,
+    pub label: String,
+    pub created_at: i64,
+}
+
+impl From<&SecretRecord> for SecretSummary {
+    fn from(secret: &SecretRecord) -> Self {
+        Self {
+            id: secret.id.clone(),
+            label: secret.label.clone(),
+            created_at: secret.created_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultStatus {
@@ -119,6 +163,22 @@ pub struct VaultStatus {
 pub struct VaultCreated {
     pub status: VaultStatus,
     pub recovery_key: String,
+}
+
+/// One human approval request, as the UI receives it over the
+/// `socketkeeper://secret-request` event. It carries no secret: the value
+/// the human chooses travels only through `answer_secret_request` and from
+/// there straight into the SSH channel.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretRequestPayload {
+    pub id: String,
+    pub profile_id: String,
+    pub label: String,
+    pub prompt: String,
+    pub preview: String,
+    /// Epoch milliseconds after which the request resolves as denied.
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -245,6 +305,43 @@ mod tests {
             "an explicit clear must survive the boundary"
         );
         assert_eq!(input.password, None, "a clear never carries a value");
+    }
+
+    #[test]
+    fn secret_summary_reaches_the_ui_without_the_value() {
+        // The UI unit builds its list against this shape; the value must never
+        // be part of it, so both facts are pinned where the edge is crossed.
+        let summary = SecretSummary {
+            id: "s1".into(),
+            label: "deploy".into(),
+            created_at: 42,
+        };
+        let wire = serde_json::to_value(&summary).unwrap();
+        assert_eq!(wire["id"], "s1");
+        assert_eq!(wire["label"], "deploy");
+        assert_eq!(wire["createdAt"], 42);
+        assert!(wire.get("value").is_none(), "the value never crosses IPC");
+    }
+
+    #[test]
+    fn secret_request_payload_serializes_the_wire_contract() {
+        // The UI unit builds the dialog against this event payload; the field
+        // names are the contract, so pin them here where the edge is crossed.
+        let payload = SecretRequestPayload {
+            id: "s1".into(),
+            profile_id: "p1".into(),
+            label: "Contabo 2".into(),
+            prompt: "password:".into(),
+            preview: "sudo apt upgrade".into(),
+            expires_at: 1_700_000_000_000,
+        };
+        let value = serde_json::to_value(&payload).unwrap();
+        assert_eq!(value["id"], "s1");
+        assert_eq!(value["profileId"], "p1");
+        assert_eq!(value["label"], "Contabo 2");
+        assert_eq!(value["prompt"], "password:");
+        assert_eq!(value["preview"], "sudo apt upgrade");
+        assert_eq!(value["expiresAt"], 1_700_000_000_000i64);
     }
 
     #[test]

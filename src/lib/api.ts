@@ -3,14 +3,21 @@ import { translateError } from "./i18n";
 import { mockApi } from "./mock";
 import type {
   BridgeSnapshot,
+  CommandLogEntry,
   ImportedKey,
   KeySummary,
   McpInfo,
   Profile,
   ProfileInput,
+  SecretRequestAction,
+  SecretSource,
+  SecretSummary,
   VaultCreated,
   VaultStatus,
 } from "./types";
+
+/** Evento que anuncia un prompt de contraseña dentro de una sesión del agente. */
+export const SECRET_REQUEST_EVENT = "socketkeeper://secret-request";
 
 const realApi = {
   vaultStatus: () => invoke<VaultStatus>("vault_status"),
@@ -33,11 +40,32 @@ const realApi = {
     invoke<ImportedKey>("import_key_from_path", { path, label, passphrase }),
   deleteKey: (id: string) => invoke<void>("delete_key", { id }),
 
+  /** Reusable secrets: only summaries cross the IPC boundary, never values. */
+  listSecrets: () => invoke<SecretSummary[]>("list_secrets"),
+  saveSecret: (label: string, value: string) =>
+    invoke<SecretSummary>("save_secret", { label, value }),
+  deleteSecret: (id: string) => invoke<void>("delete_secret", { id }),
+
   openBridge: (profileId: string) => invoke<BridgeSnapshot>("open_bridge", { profileId }),
   closeBridge: (profileId: string) => invoke<BridgeSnapshot>("close_bridge", { profileId }),
   closeAllBridges: () => invoke<BridgeSnapshot[]>("close_all_bridges"),
   bridgeStates: () => invoke<BridgeSnapshot[]>("bridge_states"),
   mcpConfig: () => invoke<McpInfo>("mcp_config"),
+
+  listCommandLog: () => invoke<CommandLogEntry[]>("list_command_log"),
+  clearCommandLog: () => invoke<void>("clear_command_log"),
+
+  /** `value` solo viaja para el origen `typed`; la bóveda nunca lo recibe. */
+  answerSecretRequest: (
+    id: string,
+    action: SecretRequestAction,
+    source: SecretSource,
+    value?: string,
+  ) =>
+    invoke<void>(
+      "answer_secret_request",
+      value === undefined ? { id, action, source } : { id, action, source, value },
+    ),
 };
 
 /**
@@ -50,6 +78,9 @@ const useMock =
   new URLSearchParams(window.location.search).has("mock");
 
 export const api: typeof realApi = useMock ? mockApi : realApi;
+
+/** El transporte simulado no emite eventos de Tauri: la UI debe saltarlos. */
+export const isMockTransport = useMock;
 
 /** Tauri rechaza con un string plano; normaliza y traduce para mostrar en UI. */
 export function errorText(error: unknown): string {

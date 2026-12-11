@@ -9,7 +9,7 @@ use crate::error::AppError;
 use crate::keys;
 use crate::model::{
     AuthRef, BridgeSnapshot, ImportedKey, KeySummary, McpInfo, Profile, ProfileInput, ProfileView,
-    VaultCreated, VaultStatus, now_millis,
+    SecretRecord, SecretSummary, VaultCreated, VaultStatus, now_millis,
 };
 use crate::vault::{Store, Vault};
 
@@ -266,6 +266,84 @@ pub fn delete_key(state: State<'_, AppState>, id: String) -> Result<(), AppError
 }
 
 #[tauri::command]
+pub fn list_secrets(state: State<'_, AppState>) -> Result<Vec<SecretSummary>, AppError> {
+    list_secrets_of(&state.vault)
+}
+
+#[tauri::command]
+pub fn save_secret(
+    state: State<'_, AppState>,
+    label: String,
+    value: String,
+) -> Result<SecretSummary, AppError> {
+    // The value is zeroized on drop; it only ever lives in the vault and in
+    // the SSH channel it is injected into.
+    let value = Zeroizing::new(value);
+    save_secret_to(&state.vault, &label, &value)
+}
+
+#[tauri::command]
+pub fn delete_secret(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    delete_secret_from(&state.vault, &id)
+}
+
+pub(crate) fn list_secrets_of(vault: &Vault) -> Result<Vec<SecretSummary>, AppError> {
+    vault.with_store(|store| Ok(store.secrets.iter().map(SecretSummary::from).collect()))
+}
+
+/// The save path against a vault, so the validation and persistence rules can
+/// be tested without a Tauri runtime. Validation runs inside the store guard:
+/// a locked vault answers "locked" before anything else.
+pub(crate) fn save_secret_to(
+    vault: &Vault,
+    label: &str,
+    value: &str,
+) -> Result<SecretSummary, AppError> {
+    vault.with_store_mut(|store| {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(AppError::Store("the secret label is required".into()));
+        }
+        // Whitespace-only is refused like the UI and the mock do, but a
+        // value that merely contains spaces is stored exactly as given:
+        // trimming a real passphrase would corrupt it.
+        if value.trim().is_empty() {
+            return Err(AppError::Store("the secret value is required".into()));
+        }
+        let record = SecretRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            label: label.to_string(),
+            value: value.to_string(),
+            created_at: now_millis(),
+        };
+        let summary = SecretSummary::from(&record);
+        store.secrets.push(record);
+        Ok(summary)
+    })
+}
+
+pub(crate) fn delete_secret_from(vault: &Vault, id: &str) -> Result<(), AppError> {
+    vault.with_store_mut(|store| {
+        if !store.secrets.iter().any(|secret| secret.id == id) {
+            return Err(AppError::Store("the secret is no longer stored".into()));
+        }
+        store.secrets.retain(|secret| secret.id != id);
+        Ok(())
+    })
+}
+
+/// Reads one stored secret by id. The value is zeroized on drop and the error
+/// never interpolates it.
+pub(crate) fn stored_secret_value(store: &Store, id: &str) -> Result<Zeroizing<String>, AppError> {
+    store
+        .secrets
+        .iter()
+        .find(|secret| secret.id == id)
+        .map(|secret| Zeroizing::new(secret.value.clone()))
+        .ok_or_else(|| AppError::Store("the secret is no longer stored".into()))
+}
+
+#[tauri::command]
 pub fn open_bridge(
     state: State<'_, AppState>,
     profile_id: String,
@@ -351,6 +429,127 @@ pub fn close_all_bridges(state: State<'_, AppState>) -> Result<Vec<BridgeSnapsho
         .iter()
         .map(|profile| state.bridges.snapshot(profile))
         .collect())
+}
+
+/// Answers one secret-approval request raised by a shell session. The secret
+/// is resolved here because this is where the vault lives; it is handed
+/// straight to the waiting session and never returned to the caller.
+#[tauri::command]
+pub fn answer_secret_request(
+    state: State<'_, AppState>,
+    id: String,
+    action: String,
+    source: String,
+    value: Option<String>,
+) -> Result<(), AppError> {
+    // The typed value is a plain `String` only for the instant it takes to
+    // move it into a zeroizing answer; every exit path drops it zeroized.
+    let value = value.map(Zeroizing::new);
+    answer_secret_request_with(
+        &state,
+        &id,
+        &action,
+        &source,
+        value.as_ref().map(|typed| typed.as_str()),
+    )
+}
+
+pub(crate) fn answer_secret_request_with(
+    state: &AppState,
+    id: &str,
+    action: &str,
+    source: &str,
+    value: Option<&str>,
+) -> Result<(), AppError> {
+    #[cfg(windows)]
+    {
+        state.bridges.resolve_secret_request(id, |pending| {
+            // Only an approval from stored material needs the vault; a deny
+            // must work even while the vault is locked. A lookup that fails
+            // returns before the request is resolved, so it stays pending for
+            // a retry within the timeout.
+            let stored: Option<Zeroizing<String>> = if action == "approve" {
+                match source {
+                    "profile-password" => state.vault.with_store(|store| {
+                        Ok(store
+                            .passwords
+                            .get(&pending.profile_id)
+                            .map(|password| Zeroizing::new(password.clone())))
+                    })?,
+                    "stored-secret" => Some(state.vault.with_store(|store| {
+                        stored_secret_value(store, value.unwrap_or_default())
+                    })?),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            secret_for_answer(
+                stored.as_ref().map(|secret| secret.as_str()),
+                action,
+                source,
+                value,
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, id, action, source, value);
+        Err(AppError::Bridge(
+            "secret approval is only available on the Windows transport".into(),
+        ))
+    }
+}
+
+/// The human's answer resolved into the secret (if any) the session types.
+/// Pure policy so the rules are testable without a live shell: a deny is
+/// always `None`, an approval needs a non-empty typed value or a stored
+/// secret, and every error is written to stay free of the value itself.
+/// `stored_secret` is whatever the caller read from the vault for the chosen
+/// source: the profile password or the reusable secret behind the given id.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn secret_for_answer(
+    stored_secret: Option<&str>,
+    action: &str,
+    source: &str,
+    value: Option<&str>,
+) -> Result<Option<Zeroizing<String>>, AppError> {
+    match action {
+        "deny" => Ok(None),
+        "approve" => match source {
+            "profile-password" => stored_secret
+                .map(|password| Zeroizing::new(password.to_string()))
+                .map(Some)
+                .ok_or_else(|| {
+                    AppError::Store(
+                        "this profile has no stored password to use; type one instead".into(),
+                    )
+                }),
+            "stored-secret" => stored_secret
+                .map(|secret| Zeroizing::new(secret.to_string()))
+                .map(Some)
+                .ok_or_else(|| AppError::Store("the secret is no longer stored".into())),
+            "typed" => value
+                .filter(|typed| !typed.trim().is_empty())
+                .map(|typed| Zeroizing::new(typed.to_string()))
+                .map(Some)
+                .ok_or_else(|| AppError::Store("a value is required to approve".into())),
+            _ => Err(AppError::Store("unknown secret source".into())),
+        },
+        _ => Err(AppError::Store("unknown approval action".into())),
+    }
+}
+
+#[tauri::command]
+pub fn list_command_log(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::command_log::CommandLogEntry>, AppError> {
+    crate::command_log::list(state.bridges.command_log_path())
+}
+
+#[tauri::command]
+pub fn clear_command_log(state: State<'_, AppState>) -> Result<(), AppError> {
+    crate::command_log::clear(state.bridges.command_log_path())
 }
 
 #[tauri::command]
@@ -504,5 +703,295 @@ mod tests {
         assert!(apply_profile_input(&mut store, input).is_err());
         assert_eq!(store.profiles.len(), 1);
         assert_eq!(stored(&store), Some("correct horse"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Secret approval answers
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_deny_never_produces_a_secret() {
+        let answer = secret_for_answer(Some("stored"), "deny", "profile-password", None).unwrap();
+        assert!(answer.is_none());
+        let answer = secret_for_answer(None, "deny", "typed", Some("typed-value")).unwrap();
+        assert!(answer.is_none());
+    }
+
+    #[test]
+    fn a_typed_approval_carries_the_typed_value() {
+        let answer = secret_for_answer(None, "approve", "typed", Some("one-time-secret")).unwrap();
+        assert_eq!(
+            answer.expect("an approved value").as_str(),
+            "one-time-secret"
+        );
+    }
+
+    #[test]
+    fn an_empty_typed_approval_is_refused_without_echoing_it() {
+        for value in [None, Some(""), Some("   ")] {
+            let error = secret_for_answer(None, "approve", "typed", value).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "vault error: a value is required to approve",
+                "the error must never interpolate the blank value"
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_password_approval_uses_the_stored_secret() {
+        let answer =
+            secret_for_answer(Some("stored-secret"), "approve", "profile-password", None).unwrap();
+        assert_eq!(
+            answer.expect("the stored password").as_str(),
+            "stored-secret"
+        );
+    }
+
+    #[test]
+    fn a_profile_password_approval_without_a_stored_secret_is_refused() {
+        let error = secret_for_answer(None, "approve", "profile-password", None).unwrap_err();
+        assert!(error.to_string().contains("no stored password"), "{error}");
+    }
+
+    #[test]
+    fn unknown_actions_and_sources_are_refused() {
+        assert!(secret_for_answer(Some("s"), "approve", "clipboard", None).is_err());
+        assert!(secret_for_answer(Some("s"), "maybe", "typed", Some("v")).is_err());
+    }
+
+    #[test]
+    fn a_stored_secret_approval_uses_the_resolved_secret() {
+        let answer = secret_for_answer(
+            Some("reusable-value"),
+            "approve",
+            "stored-secret",
+            Some("s1"),
+        )
+        .unwrap();
+        assert_eq!(
+            answer.expect("the stored secret").as_str(),
+            "reusable-value"
+        );
+    }
+
+    #[test]
+    fn an_unresolved_stored_secret_approval_is_refused_secret_free() {
+        let error = secret_for_answer(None, "approve", "stored-secret", Some("s1")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "vault error: the secret is no longer stored"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Reusable secrets
+    // -----------------------------------------------------------------------
+
+    fn unlocked_vault() -> (tempfile::TempDir, Vault) {
+        use crate::crypto::KdfParams;
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path().to_path_buf());
+        vault
+            .create_with_params(
+                "master-password",
+                KdfParams {
+                    m_cost_kib: 8 * 1024,
+                    t_cost: 1,
+                    p_cost: 1,
+                },
+            )
+            .unwrap();
+        (dir, vault)
+    }
+
+    #[test]
+    fn a_secret_roundtrips_through_save_list_and_delete() {
+        let (_dir, vault) = unlocked_vault();
+        let summary = save_secret_to(&vault, "  deploy key  ", "s3cr3t-value").unwrap();
+        assert_eq!(summary.label, "deploy key", "the label is stored trimmed");
+        assert_eq!(summary.id.len(), 36, "the id is a UUID v4 string");
+        assert!(summary.created_at > 0);
+
+        let listed = list_secrets_of(&vault).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, summary.id);
+        assert_eq!(listed[0].label, "deploy key");
+
+        delete_secret_from(&vault, &summary.id).unwrap();
+        assert!(list_secrets_of(&vault).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_blank_secret_label_is_refused() {
+        let (_dir, vault) = unlocked_vault();
+        for label in ["", "   ", "\t"] {
+            let error = save_secret_to(&vault, label, "value").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "vault error: the secret label is required"
+            );
+        }
+        assert!(list_secrets_of(&vault).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_secret_value_is_required_but_never_trimmed() {
+        let (_dir, vault) = unlocked_vault();
+        let error = save_secret_to(&vault, "deploy", "").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "vault error: the secret value is required"
+        );
+        // Whitespace-only is refused, but a value with spaces inside or at
+        // its edges is stored verbatim: it may be a real passphrase.
+        assert!(save_secret_to(&vault, "deploy", "  ").is_err());
+        let summary = save_secret_to(&vault, "deploy", " pass phrase ").unwrap();
+        let stored = vault
+            .with_store(|store| stored_secret_value(store, &summary.id))
+            .unwrap();
+        assert_eq!(stored.as_str(), " pass phrase ");
+    }
+
+    #[test]
+    fn deleting_an_unknown_secret_is_refused() {
+        let (_dir, vault) = unlocked_vault();
+        let error = delete_secret_from(&vault, "not-a-real-id").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "vault error: the secret is no longer stored"
+        );
+    }
+
+    #[test]
+    fn a_locked_vault_refuses_every_secret_command() {
+        let (_dir, vault) = unlocked_vault();
+        vault.lock().unwrap();
+        assert!(matches!(list_secrets_of(&vault), Err(AppError::Locked)));
+        assert!(matches!(
+            save_secret_to(&vault, "deploy", "value"),
+            Err(AppError::Locked)
+        ));
+        assert!(matches!(
+            delete_secret_from(&vault, "any-id"),
+            Err(AppError::Locked)
+        ));
+    }
+
+    #[cfg(windows)]
+    fn test_state(dir: &std::path::Path) -> (AppState, Arc<BridgeManager>) {
+        use crate::crypto::KdfParams;
+
+        let vault = Arc::new(Vault::new(dir.to_path_buf()));
+        vault
+            .create_with_params(
+                "master-password",
+                KdfParams {
+                    m_cost_kib: 8 * 1024,
+                    t_cost: 1,
+                    p_cost: 1,
+                },
+            )
+            .unwrap();
+        vault
+            .with_store_mut(|store| {
+                store.passwords.insert("p1".into(), "stored-secret".into());
+                Ok(())
+            })
+            .unwrap();
+        let bridges = Arc::new(BridgeManager::for_test(dir, PathBuf::from("ssh")));
+        let state = AppState {
+            vault,
+            bridges: Arc::clone(&bridges),
+        };
+        (state, bridges)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_approval_from_the_stored_password_never_leaves_the_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bridges) = test_state(dir.path());
+        let (id, mut receiver) = bridges.insert_pending_for_test("p1");
+
+        answer_secret_request_with(&state, &id, "approve", "profile-password", None).unwrap();
+
+        let secret = receiver.try_recv().unwrap().expect("approved");
+        assert_eq!(secret.as_str(), "stored-secret");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_approval_typed_in_the_dialog_reaches_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bridges) = test_state(dir.path());
+        let (id, mut receiver) = bridges.insert_pending_for_test("p1");
+
+        answer_secret_request_with(&state, &id, "approve", "typed", Some("typed-value")).unwrap();
+
+        let secret = receiver.try_recv().unwrap().expect("approved");
+        assert_eq!(secret.as_str(), "typed-value");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_deny_works_even_while_the_vault_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault::new(dir.path().to_path_buf()));
+        let bridges = Arc::new(BridgeManager::for_test(dir.path(), PathBuf::from("ssh")));
+        let state = AppState {
+            vault,
+            bridges: Arc::clone(&bridges),
+        };
+        let (id, mut receiver) = bridges.insert_pending_for_test("p1");
+
+        answer_secret_request_with(&state, &id, "deny", "typed", None).unwrap();
+
+        assert!(matches!(receiver.try_recv(), Ok(None)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_approval_from_a_stored_secret_reaches_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bridges) = test_state(dir.path());
+        let secret_id = save_secret_to(&state.vault, "deploy", "reusable-value")
+            .unwrap()
+            .id;
+        let (id, mut receiver) = bridges.insert_pending_for_test("p1");
+
+        answer_secret_request_with(&state, &id, "approve", "stored-secret", Some(&secret_id))
+            .unwrap();
+
+        let secret = receiver.try_recv().unwrap().expect("approved");
+        assert_eq!(secret.as_str(), "reusable-value");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stale_stored_secret_answer_leaves_the_request_pending_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bridges) = test_state(dir.path());
+        let (id, mut receiver) = bridges.insert_pending_for_test("p1");
+
+        let error =
+            answer_secret_request_with(&state, &id, "approve", "stored-secret", Some("gone"))
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "vault error: the secret is no longer stored"
+        );
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "a failed lookup must not resolve or drop the pending request"
+        );
+
+        answer_secret_request_with(&state, &id, "approve", "typed", Some("retry-value")).unwrap();
+        let secret = receiver.try_recv().unwrap().expect("approved after retry");
+        assert_eq!(secret.as_str(), "retry-value");
     }
 }

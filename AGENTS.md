@@ -150,8 +150,25 @@ below).
   TypeScript reports a bizarre `bigint & KeySummary` intersection error.
 - **Tauri v2 maps camelCase JS arguments to snake_case Rust parameters.** `invoke("f", { profileId })`
   reaches `profile_id`.
+- **`cargo build --release` alone does not produce a portable app on Windows.** The Tauri
+  CLI is what selects the production context; a plain cargo release build embeds the dev
+  configuration and the window opens `localhost:5173` (Edge's `ERR_CONNECTION_REFUSED`
+  neterror page) when Vite is not running. Always build with
+  `npm run tauri build -- --no-bundle` for the portable, and verify with a listener on
+  5173: a production binary must not connect to it. Once `[[bin]] socketkeeper-ssh`
+  exists, `[package] default-run = "socketkeeper"` is required or the CLI reports
+  "failed to find main binary".
 - **A stale `.dmg` breaks the next bundle** with `hdiutil: convert failed - Archivo existente`.
   Remove `src-tauri/target/release/bundle/dmg/*.dmg` and the `rw.*.dmg` intermediates first.
+- **Windows OpenSSH mux sessions cannot pass file descriptors.** With both Git's MSYS
+  ssh and MSYS2 ssh, a ControlMaster looks healthy (`-O check` passes, TCP established)
+  but every slave session dies with `mm_receive_fd: no message header` /
+  `failed to receive fd 0 from client` — AF_UNIX fd passing does not work between
+  MSYS2/Cygwin ssh processes on Windows, for key or password auth. Windows bridges
+  therefore use the app-held russh transport (`russh_bridge.rs` + `bridge_ipc.rs`)
+  behind a named pipe, reached via `socketkeeper-ssh` and the MCP; the registry
+  `transport` field says which path serves a bridge. The L15 session probe keeps
+  the Unix mux path honest about the same class of failure.
 - **The test fixtures are real keys from a public corpus.** The encrypted ones use the passphrase
   `123`. Never treat them as anything but test data.
 

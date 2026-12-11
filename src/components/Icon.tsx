@@ -23,7 +23,8 @@ export type IconName =
   | "download"
   | "trash"
   | "refresh"
-  | "bolt";
+  | "bolt"
+  | "activity";
 
 interface IconProps {
   name: IconName;
@@ -143,6 +144,7 @@ const paths: Record<IconName, ReactNode> = {
     </>
   ),
   bolt: <path d="M8.8 2.2 4.2 8.6h3.6l-.6 5.2 4.6-6.4H8.2l.6-5.2Z" />,
+  activity: <path d="M2 8h3l1.8-4.5L9.5 12 11.4 8H14" />,
 };
 
 export function Icon({ name, size = 16 }: IconProps) {

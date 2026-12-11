@@ -6,10 +6,21 @@ description = "Socket bridges for agents, without handing over secrets."
 authors = ["Socketkeeper"]
 edition = "2024"
 rust-version = "1.90"
+# The Tauri CLI needs to know which binary is the app once a second [[bin]]
+# exists; without it `tauri build` fails with "failed to find main binary".
+default-run = "socketkeeper"
 
 [lib]
 name = "socketkeeper_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "socketkeeper-ssh"
+path = "src/bin/socketkeeper-ssh.rs"
+
+[[bin]]
+name = "socketkeeper-guest"
+path = "src/bin/socketkeeper-guest.rs"
 
 [build-dependencies]
 tauri-build = { version = "2.7.6", features = [] }
@@ -30,6 +41,14 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 ssh-key = { version = "0.7.0-rc.12", features = ["ppk", "encryption", "std", "ed25519", "rsa", "p256", "dsa"] }
 thiserror = "2"
+crossterm = "0.29"
+
+[target.'cfg(windows)'.dependencies]
+russh = { version = "0.66", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "kex-dh", "kex-ecdh"] }
+interprocess = { version = "2.4", features = ["tokio"] }
+sha1 = "0.11"
+hmac = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "io-util", "sync", "net", "macros"] }
 
 [dev-dependencies]
 tempfile = "3"

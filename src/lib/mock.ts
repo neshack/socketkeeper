@@ -1,11 +1,13 @@
 import { isWindows } from "./platform";
 import type {
   BridgeSnapshot,
+  CommandLogEntry,
   ImportedKey,
   KeySummary,
   McpInfo,
   Profile,
   ProfileInput,
+  SecretSummary,
   VaultCreated,
   VaultStatus,
 } from "./types";
@@ -74,6 +76,43 @@ const profiles: Profile[] = [
 
 const socketPath = "/var/folders/sk/socketkeeper/70726f66696c6531.sock";
 
+/** Newest first, like the backend list. No secret values, ever. */
+let commandLog: CommandLogEntry[] = [
+  {
+    ts: now - 1000 * 60 * 4,
+    profileId: "p-roadmap",
+    label: "Roadmap staging",
+    kind: "secret-approved",
+    command: null,
+    exitCode: null,
+    durationMs: null,
+  },
+  {
+    ts: now - 1000 * 60 * 5,
+    profileId: "p-roadmap",
+    label: "Roadmap staging",
+    kind: "exec",
+    command: "uptime && df -h /",
+    exitCode: 0,
+    durationMs: 842,
+  },
+  {
+    ts: now - 1000 * 60 * 18,
+    profileId: "p-roadmap",
+    label: "Roadmap staging",
+    kind: "shell",
+    command: null,
+    exitCode: 0,
+    durationMs: 47_300,
+  },
+];
+
+/** Solo resúmenes: el valor de un secreto nunca llega a la UI ni al mock. */
+const secrets: SecretSummary[] = [
+  { id: "sec-sudo", label: "sudo producción", createdAt: now - 86_400_000 * 5 },
+  { id: "sec-db", label: "Base de datos facturación", createdAt: now - 86_400_000 * 21 },
+];
+
 const bridges: Record<string, BridgeSnapshot> = {
   "p-roadmap": {
     profileId: "p-roadmap",
@@ -106,6 +145,8 @@ const scenario = params.get("mock");
 if (scenario === "empty") {
   profiles.length = 0;
   keys.length = 0;
+  secrets.length = 0;
+  commandLog = [];
   Object.keys(bridges).forEach((id) => delete bridges[id]);
 }
 if (scenario === "stale" && bridges["p-roadmap"]) {
@@ -120,6 +161,11 @@ if (scenario === "stale" && bridges["p-roadmap"]) {
 let vaultState: VaultStatus["state"] =
   scenario === "absent" ? "absent" : scenario === "locked" ? "locked" : "unlocked";
 let hasRecoveryKey = scenario !== "absent";
+
+/** Mismo rechazo que el backend real: los comandos de la bóveda exigen desbloqueo. */
+function requireUnlocked() {
+  if (vaultState !== "unlocked") throw "the vault is locked";
+}
 
 const snapshotPath = (profileId: string) =>
   `/var/folders/sk/socketkeeper/${profileId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 16)}.sock`;
@@ -223,6 +269,32 @@ export const mockApi = {
     if (index >= 0) keys.splice(index, 1);
   },
 
+  listSecrets: async (): Promise<SecretSummary[]> => {
+    requireUnlocked();
+    return [...secrets];
+  },
+
+  saveSecret: async (label: string, value: string): Promise<SecretSummary> => {
+    requireUnlocked();
+    if (!label.trim()) throw "the secret label is required";
+    if (!value.trim()) throw "the secret value is required";
+    // El valor se descarta a propósito: la UI nunca lo vuelve a ver.
+    const secret: SecretSummary = {
+      id: `sec-${Math.random().toString(36).slice(2, 8)}`,
+      label: label.trim(),
+      createdAt: Date.now(),
+    };
+    secrets.push(secret);
+    return secret;
+  },
+
+  deleteSecret: async (id: string): Promise<void> => {
+    requireUnlocked();
+    const index = secrets.findIndex((secret) => secret.id === id);
+    if (index < 0) throw "the secret is no longer stored";
+    secrets.splice(index, 1);
+  },
+
   openBridge: async (profileId: string): Promise<BridgeSnapshot> => {
     const socket = snapshotPath(profileId);
     const profile = profiles.find((candidate) => candidate.id === profileId);
@@ -288,4 +360,13 @@ export const mockApi = {
     binaryExists: true,
     liveBridges: Object.values(bridges).filter((b) => b.phase === "open").length,
   }),
+
+  listCommandLog: async (): Promise<CommandLogEntry[]> => [...commandLog],
+
+  clearCommandLog: async (): Promise<void> => {
+    commandLog = [];
+  },
+
+  /** Las solicitudes de secreto nacen de la sesión russh; el mock no las emite. */
+  answerSecretRequest: async (): Promise<void> => undefined,
 };

@@ -78,3 +78,44 @@ export interface BridgeSnapshot {
   detail: string | null;
   openedAt: number | null;
 }
+
+/**
+ * Emitted as `socketkeeper://secret-request` when an interactive session hits
+ * a password prompt. `expiresAt` is milliseconds since the Unix epoch, like
+ * every other timestamp in this model.
+ */
+export interface SecretRequest {
+  id: string;
+  profileId: string;
+  label: string;
+  prompt: string;
+  preview: string;
+  expiresAt: number;
+}
+
+export type SecretRequestAction = "approve" | "deny";
+/**
+ * `stored-secret` carries the stored secret's id in the `value` argument; the
+ * secret itself never crosses the IPC boundary.
+ */
+export type SecretSource = "profile-password" | "typed" | "stored-secret";
+
+export type CommandLogKind = "exec" | "shell" | "secret-approved" | "secret-denied";
+
+/** One audit entry: what ran over an open bridge, never any secret value. */
+export interface CommandLogEntry {
+  ts: number;
+  profileId: string;
+  label: string;
+  kind: CommandLogKind;
+  command: string | null;
+  exitCode: number | null;
+  durationMs: number | null;
+}
+
+/** A reusable secret as the UI sees it: the value never leaves the vault. */
+export interface SecretSummary {
+  id: string;
+  label: string;
+  createdAt: number;
+}

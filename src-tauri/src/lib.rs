@@ -1,21 +1,59 @@
 mod bridge;
+pub mod bridge_ipc;
+mod command_log;
 mod commands;
 mod crypto;
 mod error;
 mod keys;
 mod model;
 mod private_fs;
+#[cfg(windows)]
+pub mod russh_bridge;
 mod vault;
 #[cfg(test)]
 mod verifier_regressions;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::Manager;
 
-use bridge::BridgeManager;
+use bridge::{BridgeManager, SecretRequests};
 use commands::AppState;
+use model::SecretRequestPayload;
 use vault::Vault;
+
+/// Delivers a secret-approval request to the webview. The shell session that
+/// raises it runs on the bridge runtime thread; `AppHandle` is the
+/// thread-safe door back into Tauri, and the payload never carries a secret.
+struct TauriSecretRequests {
+    app: tauri::AppHandle,
+}
+
+impl SecretRequests for TauriSecretRequests {
+    fn ask(&self, payload: &SecretRequestPayload) {
+        use tauri::Emitter;
+        if self
+            .app
+            .emit("socketkeeper://secret-request", payload)
+            .is_err()
+        {
+            log::warn!("could not deliver a secret request to the window");
+        }
+    }
+}
+
+/// Resolves the app data directory. A non-empty (after trimming)
+/// `SOCKETKEEPER_DATA_DIR` value is used as-is — never joined with the
+/// platform bundle directory — so a portable copy can carry its vault and
+/// bridge registry with it. Unset, empty, or whitespace-only values keep
+/// the platform `app_data_dir()` fallback unchanged.
+fn data_dir_from_env(value: Option<&str>, fallback: &Path) -> PathBuf {
+    match value {
+        Some(value) if !value.trim().is_empty() => PathBuf::from(value),
+        _ => fallback.to_path_buf(),
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -30,12 +68,18 @@ pub fn run() {
                 )?;
             }
 
-            let data_dir = app.path().app_data_dir()?;
+            let fallback_data_dir = app.path().app_data_dir()?;
+            let env_data_dir = std::env::var("SOCKETKEEPER_DATA_DIR").ok();
+            let data_dir = data_dir_from_env(env_data_dir.as_deref(), &fallback_data_dir);
             std::fs::create_dir_all(&data_dir)?;
             let bridges_dir = data_dir.join("bridges");
+            let requests: Option<Arc<dyn SecretRequests>> = Some(Arc::new(TauriSecretRequests {
+                app: app.handle().clone(),
+            }));
             let bridges = Arc::new(BridgeManager::new(
                 bridges_dir,
                 data_dir.join("bridges.json"),
+                requests,
             ));
             let _ = bridges.purge_stale();
 
@@ -79,12 +123,46 @@ pub fn run() {
             commands::delete_profile,
             commands::import_key_from_path,
             commands::delete_key,
+            commands::list_secrets,
+            commands::save_secret,
+            commands::delete_secret,
             commands::open_bridge,
             commands::close_bridge,
             commands::close_all_bridges,
+            commands::answer_secret_request,
             commands::bridge_states,
             commands::mcp_config,
+            commands::list_command_log,
+            commands::clear_command_log,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Socketkeeper");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::data_dir_from_env;
+    use std::path::{Path, PathBuf};
+
+    fn fallback() -> PathBuf {
+        Path::new("platform").join("com.socketkeeper.app")
+    }
+
+    #[test]
+    fn data_dir_from_env_uses_value_as_is() {
+        let value = Path::new("portable").join("socketkeeper-data");
+        let resolved = data_dir_from_env(Some(value.to_str().unwrap()), &fallback());
+        assert_eq!(resolved, value);
+    }
+
+    #[test]
+    fn data_dir_from_env_falls_back_when_unset() {
+        assert_eq!(data_dir_from_env(None, &fallback()), fallback());
+    }
+
+    #[test]
+    fn data_dir_from_env_falls_back_when_empty_or_whitespace() {
+        assert_eq!(data_dir_from_env(Some(""), &fallback()), fallback());
+        assert_eq!(data_dir_from_env(Some("   \t  "), &fallback()), fallback());
+    }
 }
