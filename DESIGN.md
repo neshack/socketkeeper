@@ -29,7 +29,7 @@ retraction and live conduit flow, copies the agent command or inspects MCP
 wiring in one click, and can revoke one or all bridges immediately.
 
 **FIRST VIEWPORT.** A collapsible profile rail (`304px` expanded / `64px`
-compact, `⌘B`) with quick search (`⌘K`) and collapsible `Perfiles` and
+compact, `⌘B`/`Ctrl+B`) with quick search (`⌘K`/`Ctrl+K`) and collapsible `Perfiles` and
 `Llaves` sections; the selected profile rendered as a high-voltage plan-drawn
 lock chamber; live status, uptime, and socket path beneath it; and collapsible
 panels below (`Acceso para agentes`, `Detalles técnicos`, `Integración MCP`,

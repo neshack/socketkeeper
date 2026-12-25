@@ -130,9 +130,9 @@ Why `russh` on Windows: native Win32 OpenSSH cannot multiplex (`getsockname fail
 socket`), and MSYS2/Git-for-Windows OpenSSH mux sessions cannot pass file descriptors
 (`mm_receive_fd: no message header`) — a ControlMaster looks healthy (`-O check` passes) but every
 slave session dies. The app-held russh transport avoids fd passing entirely. Separately,
-`resolve_windows_ssh` (Git for Windows' MSYS `usr\bin\ssh.exe`, overridable with
-`SOCKETKEEPER_SSH`) is still used where a real `ssh` binary is required, and the copyable agent
-command names the full path because `ssh` in PowerShell resolves to the native one.
+`SOCKETKEEPER_CLIENT` overrides the `socketkeeper-ssh` client used by the MCP and the Windows
+bridge; the copyable agent command invokes that client with `--endpoint`. `SOCKETKEEPER_SSH`
+overrides the Unix `ssh` binary used by the ControlMaster path and the MCP.
 
 Bridge lifecycle:
 
@@ -227,7 +227,8 @@ only `npm run tauri build -- --no-bundle` produces a production-context app bina
 | `npm run build` | `tsc -b` + vite build |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | App suite (unix transport tests gated off on Windows) |
 | `cargo test --manifest-path mcp/Cargo.toml` | MCP suite |
-| `npm run tauri build` | Installers (`.app`/`.dmg`, Windows `.msi`/NSIS `.exe`) |
+| `npm run tauri build` | Installers (`.app`/`.dmg`, Windows `.msi`/NSIS `.exe`, Linux `.deb`/AppImage) |
+| `npm run tauri build -- --bundles appimage` | Linux AppImage only |
 | `npm run mcp:build` | Release MCP binary |
 
 Conventions: Rust `cargo fmt` before committing; no `unwrap()` in command paths (return
@@ -248,9 +249,10 @@ context; a stale `.dmg` breaks bundling (`hdiutil: convert failed`).
 |---|---|---|---|
 | macOS | ✅ | OpenSSH ControlMaster (unix socket) | Built and verified |
 | Windows x64 | ✅ | App-held `russh` named pipe via `socketkeeper-ssh`; guest relay for VM guests | Built and verified |
-| Linux | — | Designed for, never built | Not shipped |
-| Windows guest (VMware) | ✅ portable, no install | `russh` in guest + `guest-relay` to host | Code + suites verified; live VM E2E checklist pending (feature log L6) |
+| Linux x86_64 | ✅ | OpenSSH ControlMaster (unix socket) | AppImage built and smoke-tested on Fedora 45; not yet published as a release asset |
+| Windows guest (VMware) | ✅ portable, no install | `russh` in guest + `guest-relay` to host | Code, suites and live VM E2E verified (feature log L10) |
 
 Deferred / refused: local port forwarding for web-app exploration (deferred, not designed);
-classic PEM/PKCS#1 keys (refused explicitly). The app does not proxy, inspect, or log agent
-commands beyond the activity log; it grants transport and says so plainly.
+classic PEM/PKCS#1 keys (refused explicitly). The app does not proxy, inspect, or restrict agent
+commands; it grants transport, records a secret-free command activity log, and gates typed secrets
+behind human approval.

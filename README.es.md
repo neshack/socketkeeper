@@ -2,7 +2,7 @@
 
 **English:** [README.md](README.md)
 
-Una aplicación de escritorio para macOS y Windows que convierte una sesión SSH autenticada en un
+Una aplicación de escritorio para macOS, Windows y Linux que convierte una sesión SSH autenticada en un
 socket con nombre y revocable al instante que un agente puede usar, sin que el agente tenga nunca
 una contraseña, una clave privada ni una frase de paso.
 
@@ -12,15 +12,27 @@ La mayoría de las formas de dar acceso a un servidor a un agente entregan un se
 de clave en el repositorio, una contraseña en `.env`, un proxy en el que hay que confiar para cada
 comando. Socketkeeper entrega una puerta.
 
-Tú te conectas una vez. La aplicación abre un ControlMaster de OpenSSH, conserva el socket y te
+Tú te conectas una vez. En macOS y Linux la aplicación abre un ControlMaster de OpenSSH y te
 entrega una línea:
 
 ```
-ssh -S "/Users/you/Library/Application Support/com.socketkeeper.app/bridges/<id>/control.sock" -p 2222 deploy@host
+ssh -S "/tmp/socketkeeper/<16-char-id>.sock" -p 2222 "deploy@host"
 ```
 
-Esa línea no contiene ningún secreto. Cerrar el puente hace salir al master, borra el socket y esa
-línea deja de funcionar para cualquiera que haya guardado una copia.
+En Windows el puente es una sesión russh mantenida por la aplicación detrás de una named pipe,
+a la que se llega mediante el cliente `socketkeeper-ssh` incluido:
+
+```
+& 'C:\ruta\a\socketkeeper-ssh.exe' --endpoint '\\.\pipe\socketkeeper-<id>'
+```
+
+Ninguna de las dos líneas contiene secretos. Cerrar el puente detiene el master (o la sesión russh)
+y borra el socket (o cierra la named pipe), de modo que esa línea deja de funcionar para cualquiera
+que haya guardado una copia.
+
+Los secretos reutilizables con nombre se guardan en el vault y se inyectan en el canal SSH solo
+después de que una persona apruebe la solicitud en el diálogo de aprobación; sus valores nunca
+llegan al agente, a la interfaz, a argv, a los registros ni al registro de puentes.
 
 ## Claves
 
@@ -33,11 +45,16 @@ mensaje claro en lugar de interpretarse a medias.
 
 ## El vault
 
-Los perfiles, las claves y las contraseñas viven en un solo archivo:
+Los perfiles, las claves, las contraseñas y los secretos reutilizables viven en un solo archivo
+cifrado:
 
-```
-~/Library/Application Support/com.socketkeeper.app/vault.json
-```
+| Plataforma | Ubicación del vault |
+| --- | --- |
+| macOS | `~/Library/Application Support/com.socketkeeper.app/vault.json` |
+| Windows | `%APPDATA%\com.socketkeeper.app\vault.json` |
+| Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/com.socketkeeper.app/vault.json` |
+
+`SOCKETKEEPER_DATA_DIR` sustituye el directorio de la plataforma en instalaciones portables.
 
 - Clave maestra: Argon2id, 64 MiB, t=3, p=1, sal de 16 bytes.
 - Cifrado por sobres (v2): el contenido se sella una sola vez con una clave de datos aleatoria de
@@ -57,13 +74,15 @@ como la clave de recuperación, los datos desaparecen: no hay servidor, ni cuent
 
 ## Lo que no hace
 
-- No actúa como proxy, no inspecciona ni registra los comandos del agente. La aplicación concede
-  el transporte; lo que ocurre sobre el socket queda entre el agente y el servidor.
+- No actúa como proxy ni restringe los comandos del agente. La aplicación concede el transporte; en
+  Windows la sesión russh debe ver el flujo de comandos para retransmitirlo y controlar los secretos
+  escritos, y ambos transportes registran un historial sin secretos (`command-log.jsonl`, visible en
+  el panel de Actividad) con el comando, el código de salida y la duración. Los valores de los
+  secretos y el texto de las peticiones nunca se registran.
 - No oculta el mecanismo. La ruta del socket es la credencial, y la interfaz lo dice así.
-- Todavía no afirma soporte para Linux. macOS y Windows x64 están compilados y verificados; en
-  Windows el transporte del puente necesita el OpenSSH MSYS que incluye Git for Windows, porque el
-  OpenSSH nativo de Win32 no puede multiplexar un ControlMaster. La aplicación, el vault y el
-  servidor MCP funcionan de forma nativa en Windows.
+- macOS, Windows x64 y Linux x86_64 están compilados y verificados. En Unix los puentes usan el
+  ControlMaster del OpenSSH del sistema; en Windows usan el transporte russh mantenido por la
+  aplicación sobre una named pipe, por lo que el OpenSSH MSYS de Git for Windows ya no hace falta.
 
 ## Agentes: el servidor MCP
 
@@ -91,10 +110,11 @@ cargo build --release --manifest-path mcp/Cargo.toml
 }
 ```
 
-Existen dos variables de entorno para pruebas y configuraciones inusuales: `SOCKETKEEPER_REGISTRY`
-apunta a un archivo `bridges.json` diferente, y `SOCKETKEEPER_SSH` a un binario `ssh` diferente.
-
-`SOCKETKEEPER_DATA_DIR` hace que tanto la aplicación como este servidor usen un directorio de datos
+Variables de entorno: `SOCKETKEEPER_REGISTRY` apunta a un archivo `bridges.json` diferente,
+`SOCKETKEEPER_SSH` a un binario `ssh` de Unix diferente, `SOCKETKEEPER_CLIENT` sustituye al
+cliente `socketkeeper-ssh` de Windows, `SOCKETKEEPER_RELAY_DIR` activa el relé de invitado
+descrito abajo y `SOCKETKEEPER_DATA_DIR` hace que tanto la aplicación como este servidor usen un
+directorio de datos
 portable: el registro se lee desde `<dir>/bridges.json` en lugar del directorio de datos de la
 plataforma (`SOCKETKEEPER_REGISTRY` sigue ganando cuando está definida). Valores no definidos,
 vacíos o solo con espacios conservan el valor predeterminado de la plataforma.
@@ -170,13 +190,15 @@ npm install
 npm run tauri dev      # app with hot reload
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run build          # typecheck + frontend bundle
-npm run tauri build    # .app bundle
+npm run tauri build                        # .app/.dmg, .msi/.exe NSIS o .deb/AppImage
+npm run tauri build -- --bundles appimage   # solo AppImage de Linux
 ```
 
-Requiere Rust 1.90+, Node 20+ y el cliente OpenSSH del sistema. En Windows, los puentes requieren
-además [Git for Windows](https://git-scm.com/download/win) (su `usr\bin\ssh.exe` es el único
-OpenSSH allí que admite ControlMaster); define `SOCKETKEEPER_SSH` para apuntar a otro.
-`npm run tauri build` produce los instaladores `.msi` y `.exe` NSIS en Windows.
+Requiere Rust 1.90+, Node 20+ y (en Unix) el cliente OpenSSH del sistema con soporte de
+ControlMaster. En Linux hacen falta los paquetes de desarrollo de WebKitGTK 4.1; para ejecutar
+un AppImage se necesita `libfuse2` o `--appimage-extract-and-run`. En Windows,
+`SOCKETKEEPER_SSH` solo sustituye la ruta mux de Unix que usan las pruebas de desarrollo; los
+puentes de producción usan el cliente russh incluido.
 
 ## Licencia
 

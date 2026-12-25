@@ -134,10 +134,9 @@ Por qué `russh` en Windows: el OpenSSH nativo de Win32 no puede multiplexar (`g
 failed: Not a socket`), y las sesiones mux de OpenSSH MSYS2/Git-for-Windows no pueden pasar
 descriptores de archivo (`mm_receive_fd: no message header`): un ControlMaster parece sano
 (`-O check` pasa) pero cada sesión esclava muere. El transporte russh mantenido por la app evita
-por completo el paso de descriptores. Por separado, `resolve_windows_ssh` (el
-`usr\bin\ssh.exe` MSYS de Git for Windows, sustituible con `SOCKETKEEPER_SSH`) se usa aún donde
-se requiere un binario `ssh` real, y el comando copiable para el agente nombra la ruta completa
-porque `ssh` en PowerShell se resuelve al nativo.
+por completo el paso de descriptores. `SOCKETKEEPER_CLIENT` sustituye al cliente `socketkeeper-ssh` usado por el MCP y el puente de
+Windows; el comando copiable invoca ese cliente con `--endpoint`. `SOCKETKEEPER_SSH` sustituye al
+binario `ssh` de Unix usado por ControlMaster y el MCP.
 
 Ciclo de vida del puente:
 
@@ -237,7 +236,8 @@ de producción.
 | `npm run build` | `tsc -b` + build de vite |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Suite de la app (tests de transporte unix desactivados en Windows) |
 | `cargo test --manifest-path mcp/Cargo.toml` | Suite del MCP |
-| `npm run tauri build` | Instaladores (`.app`/`.dmg`, Windows `.msi`/`.exe` NSIS) |
+| `npm run tauri build` | Instaladores (`.app`/`.dmg`, Windows `.msi`/`.exe` NSIS, Linux `.deb`/AppImage) |
+| `npm run tauri build -- --bundles appimage` | Solo AppImage de Linux |
 | `npm run mcp:build` | Binario MCP release |
 
 Convenciones: `cargo fmt` de Rust antes de commitear; sin `unwrap()` en rutas de comandos
@@ -260,10 +260,10 @@ un `.dmg` obsoleto rompe el bundle (`hdiutil: convert failed`).
 |---|---|---|---|
 | macOS | ✅ | ControlMaster de OpenSSH (socket unix) | Compilado y verificado |
 | Windows x64 | ✅ | Named pipe `russh` mantenido por la app vía `socketkeeper-ssh`; relé de invitado para VMs | Compilado y verificado |
-| Linux | — | Diseñado, nunca compilado | No distribuido |
+| Linux x86_64 | ✅ | ControlMaster de OpenSSH (socket unix) | AppImage compilado y probado en Fedora 45; aún no publicado como asset de release |
 | Invitado Windows (VMware) | ✅ portable, sin instalar | `russh` en el invitado + `guest-relay` hacia el host | Código + suites verificados; checklist E2E manual en vivo completada OK por el usuario (log L10) |
 
 Aplazado / rechazado: el reenvío local de puertos para explorar una app web (aplazado, no
 diseñado); las claves PEM/PKCS#1 clásicas (rechazadas explícitamente). La app no actúa como
-proxy, no inspecciona ni registra los comandos del agente más allá del log de actividad;
-concede el transporte y lo dice claramente.
+proxy, no restringe los comandos del agente; concede el transporte, registra un historial de comandos sin
+secretos y somete los secretos escritos a aprobación humana, y lo dice claramente.

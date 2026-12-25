@@ -4,11 +4,12 @@ Start here, then read in this order:
 
 1. `PRODUCT.md` — users, purpose, positioning, hard constraints. Product truth beats taste.
 2. `DESIGN.md` — the committed visual world, its tokens, and what it refuses.
-3. `odd/tasks/socketkeeper-v1.md` — specs `S1..S11`, the task log, and the traps already paid for.
+3. `odd/tasks/socketkeeper-v1.md` — specs `S1..S18`, the task log, and the traps already paid for.
+4. `odd/tasks/windows-russh-transport.md`, `odd/tasks/reusable-secrets.md`, `odd/tasks/socketkeeper-guest-relay.md` — later feature specs and decisions.
 
 ## What this is
 
-A desktop app for macOS and Windows (Tauri v2 + React/TypeScript) that turns one authenticated SSH
+A desktop app for macOS, Windows and Linux (Tauri v2 + React/TypeScript) that turns one authenticated SSH
 session into a narrow, named, instantly revocable socket an agent can use. The agent never receives
 a password, a private key, or a passphrase — it receives a socket path.
 
@@ -25,10 +26,13 @@ and do not "temporarily" route a secret somewhere convenient.
 2. **The MCP cannot grant access.** `mcp/src/main.rs` exposes exactly two tools: `list_bridges` and
    `run_command`. It never opens a bridge and never reads the vault. It reads `bridges.json`, a
    non-secret registry the app republishes on every open and close.
-3. **Closing is revocation.** Closing a bridge must kill the master process and delete its socket,
-   so a copied command stops working.
-4. **Secrets exist on disk only for the handshake.** The identity file and the askpass helper live
-   in a `0700` directory, are `0600`, and are deleted as soon as the master is up.
+3. **Closing is revocation.** Closing a bridge must kill the master process and delete its socket
+   (or stop the app-held russh session and close its named pipe on Windows), so a copied command
+   stops working.
+4. **Secrets exist on disk only for the handshake.** On Unix, the identity file (`0600`) and the
+   executable askpass helper (`0700`) live in a `0700` directory and are deleted once a real
+   session through the master succeeds; the Windows russh path keeps keys in memory and writes no
+   secret files to disk.
 5. **A crash must not leave secrets behind.** `BridgeManager::purge_stale()` wipes the bridge root
    at startup. Keep that behavior.
 6. **Errors never interpolate secrets.** `src-tauri/src/error.rs` is written for that. A variant that
@@ -43,7 +47,12 @@ If a change must touch any of the above, record it in the feature log first and 
 | `src-tauri/src/crypto.rs` | Argon2id key derivation, XChaCha20-Poly1305 seal/open, AAD binding |
 | `src-tauri/src/vault.rs` | Vault file, session mutex, store, atomic private writes |
 | `src-tauri/src/keys.rs` | PPK v2/v3 and OpenSSH import, conversion, fingerprint |
-| `src-tauri/src/bridge.rs` | OpenSSH ControlMaster lifecycle, registry publishing, workdir hygiene |
+| `src-tauri/src/bridge.rs` | Platform dispatch, Unix OpenSSH ControlMaster lifecycle, L15 session probe, registry publishing, workdir hygiene |
+| `src-tauri/src/russh_bridge.rs` | Windows app-held russh transport, secret approval and output inspection |
+| `src-tauri/src/bridge_ipc.rs` | Named-pipe endpoint behind Windows bridges |
+| `src-tauri/src/command_log.rs` | Command Activity log (`command-log.jsonl`), secret-free |
+| `src-tauri/src/bin/socketkeeper-ssh.rs` | Windows client that relays stdin/stdout to a bridge named pipe |
+| `src-tauri/src/bin/socketkeeper-guest.rs` | Portable VM watcher that publishes a relay registry over a shared folder |
 | `src-tauri/src/commands.rs` | The IPC surface. This is the only place the frontend can reach |
 | `src-tauri/src/model.rs` | Stored types and the IPC-facing summaries |
 | `mcp/src/main.rs` | Stdio MCP server: JSON-RPC, two tools, no vault access |
@@ -58,15 +67,17 @@ If a change must touch any of the above, record it in the feature log first and 
 npm install
 npm run tauri dev            # app with hot reload
 npm run build                # tsc -b + vite build
-npm run tauri build          # .app and .dmg (see traps below)
+npm run tauri build          # .app/.dmg, .msi/NSIS .exe or AppImage/.deb
 
+npm run tauri build -- --bundles appimage   # Linux AppImage
 cargo test --manifest-path src-tauri/Cargo.toml    # app suite (unix transport tests are gated off on Windows)
-cargo test --manifest-path mcp/Cargo.toml          # 12 tests (one spawn test is unix-only)
+cargo test --manifest-path mcp/Cargo.toml          # 38 tests (unix spawn/transport tests are gated off on Windows)
 npm run mcp:build            # release MCP binary
 ```
 
 On Windows the same commands work from PowerShell; `npm run tauri build` produces the `.msi` and
-NSIS `.exe` installers.
+NSIS `.exe` installers. On Linux an AppImage needs the WebKitGTK 4.1 development packages to build
+and `libfuse2` (or `--appimage-extract-and-run`) to run without FUSE installed.
 
 Design iteration without a Rust build: `npm run dev`, then open
 `http://localhost:5173/?mock=1`. States: `?mock=absent` (create vault), `?mock=locked` (unlock & recovery),
@@ -96,18 +107,20 @@ Headless screenshots at the shipping size:
 
 ## Current state
 
-**Done and verified:** vault v2 envelope encryption (create/unlock/recover/change-password/rotate-recovery-key, Argon2id + XChaCha20-Poly1305, transparent v1→v2 upgrade), PPK v2/v3 import including encrypted keys, profile store with optional password beside key, non-blocking ControlMaster bridge lifecycle with revocation and kill switch, Spanish dual-theme UI (`light`/`dark`/`system`) with collapsible rail/panels, Vault Settings, high-voltage animated LockChamber, and the MCP server. Both suites green on macOS and on Windows (12 MCP tests; the app suite gates its unix-only transport tests on Windows), `oxlint` and `vite build` clean.
+**Done and verified:** vault v2 envelope encryption (create/unlock/recover/change-password/rotate-recovery-key, Argon2id + XChaCha20-Poly1305, transparent v1→v2 upgrade), PPK v2/v3 import including encrypted keys, profile store with optional password beside key, reusable secrets with a human approval gate, secret-free command activity log, Unix non-blocking ControlMaster bridge lifecycle with revocation and kill switch, Windows app-held russh transport behind a named pipe, portable guest relay for VMware VMs, Spanish dual-theme UI (`light`/`dark`/`system`) with collapsible rail/panels, Vault Settings, high-voltage animated LockChamber, and the vault-blind MCP server. Both suites green on Linux (103 lib + 8 watcher + 19 ssh client = 130 app, 38 MCP), `oxlint` and `vite build` clean. Release `v0.1.0` cut with Windows x64 installers and the four-binary portable bundle; live VM E2E passed.
 
 **Pending:**
 
-- Linux is designed-for but never built.
 - Local port forwarding for exploring a web app over an existing session. Deferred, not designed.
 - Classic PEM/PKCS#1 keys are refused with an explicit message rather than parsed. Supporting them
   means a PKCS#8 path through `ssh-key`.
+- Linux AppImage built and smoke-tested on Fedora 45 x86_64, but no Linux release asset or distro
+  packaging has been published yet.
 
-macOS and Windows x64 are built: `npm run tauri build` produces a macOS `.app`/`.dmg` and a Windows
-`.msi`/NSIS `.exe`. The Windows bridge transport needs Git for Windows' MSYS OpenSSH (see the traps
-below).
+macOS, Windows x64 and Linux x86_64 build: `npm run tauri build` produces a macOS `.app`/`.dmg`, a
+Windows `.msi`/NSIS `.exe`, or Linux `.deb`/AppImage (`npm run tauri build -- --bundles appimage`).
+Windows bridges use the app-held russh transport and `socketkeeper-ssh`, with no MSYS OpenSSH
+requirement.
 
 ## Traps already paid for
 
@@ -126,10 +139,11 @@ below).
   touch `socket_path_for` or `short_socket_root`, keep the regression test green.
 - **The askpass helper must be executable.** `ssh` `exec()`s it; 0600 makes password auth fail with
   `Permission denied`. It is written 0700, while the identity file stays 0600.
-- **Native Windows ssh cannot multiplex.** `C:\Windows\System32\OpenSSH\ssh.exe` fails a
-  ControlMaster with `getsockname failed: Not a socket`; only the MSYS OpenSSH from Git for Windows
-  (`usr\bin\ssh.exe`) implements it. `resolve_windows_ssh` finds it, `SOCKETKEEPER_SSH` overrides it,
-  and the copyable agent command must name the full path: `ssh` in PowerShell is the native one.
+- **Native Windows ssh cannot multiplex (historical v1 transport, superseded).**
+  `C:\Windows\System32\OpenSSH\ssh.exe` fails a ControlMaster with `getsockname failed: Not a
+  socket`, while Git for Windows' MSYS ssh (`usr\bin\ssh.exe`) opens the mux client path. The v1
+  Windows transport used that MSYS ssh; the current Windows transport is the app-held russh session
+  behind a named pipe (see the russh trap below).
 - **Windows privacy is a DACL, not a mode.** `private_fs` restricts secret-bearing paths with
   `icacls`, granted to the current user's SID from `whoami /user`; account names can fail to
   resolve (an Azure AD name did). `ssh-keygen` on Windows enforces that DACL, so any test that
@@ -140,6 +154,10 @@ below).
 - **The bridge tests use a stub that only creates a regular file.** That is enough for the state
   machine and not enough for the OS: a real socket bind is a separate check, and the path-length
   test exists because the stub hid a fatal bug for an entire build.
+- **Stub scripts must capture `argv="$*"` before the `shift` loop.** The L15 probe sends
+  `PreferredAuthentications=none` to prove a real session through the master; checking `$*` after
+  shifting every argument away silently breaks every askpass/bridge stub (10 Linux tests failed
+  with `the server did not answer in time` until the argv capture was restored).
 - **`ssh-key` key algorithms are opt-in features.** Without `ed25519`, `rsa`, `p256`, `dsa` you get
   `unsupported algorithm: ssh-ed25519` while parsing a perfectly valid PPK. The PPK container parses
   fine; only the key material fails.

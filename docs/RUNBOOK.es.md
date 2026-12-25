@@ -11,7 +11,7 @@ Este runbook cubre los dos únicos escenarios de ejecución admitidos:
 
 | Escenario | Dónde vive el master del puente | Cómo llega el agente hasta él | Ir a |
 |---|---|---|---|
-| **A — Directo** | En tu propia máquina (macOS o Windows) | Socket local / named pipe vía el servidor MCP | [Escenario A](#escenario-a--ejecución-directa-en-tu-máquina) |
+| **A — Directo** | En tu propia máquina (macOS, Windows o Linux) | Socket local / named pipe vía el servidor MCP | [Escenario A](#escenario-a--ejecución-directa-en-tu-máquina) |
 | **B — Relé de invitado en VM** | Dentro de una VM invitada de Windows en VMware | Carpeta compartida (`\\vmware-host\Shared Folders\…`) vía el watcher `socketkeeper-guest` | [Escenario B](#escenario-b--ejecución-a-través-de-una-máquina-virtual-vmware) |
 
 ```mermaid
@@ -44,7 +44,7 @@ flowchart TD
 | Cliente `socketkeeper-ssh` | Windows directo: incluido junto a la app | ✅ invitado (lo acciona el watcher) |
 | Watcher `socketkeeper-guest` | — | ✅ solo invitado |
 | VMware Tools + carpeta compartida HGFS montada en ambos sentidos | — | ✅ |
-| Git for Windows (OpenSSH MSYS) | Solo si tu build aún usa la ruta mux de OpenSSH (ver Resolución de problemas) | No requerido para la ruta de relé |
+| OpenSSH de Unix con ControlMaster | Directo en macOS/Linux (`ssh` del sistema) | No hace falta en el host (el relé usa la carpeta compartida) |
 | Ruta de red invitado → servidor SSH (p. ej. VPN del invitado) | — | ✅ el invitado debe poder llegar al servidor |
 
 ### Los cuatro binarios portables
@@ -138,7 +138,7 @@ flowchart LR
    - Builds Windows: el transporte `russh` mantenido por la app detrás del named pipe
      `\\.\pipe\socketkeeper-<id>`, alcanzado mediante `socketkeeper-ssh`.
 3. La app vuelve a publicar `bridges.json` (id de perfil, etiqueta, host, puerto, usuario,
-   endpoint, `transport`, momento de apertura). No contiene **ningún secreto**.
+   `socketPath`, `transport` opcional, momento de apertura). No contiene **ningún secreto**.
 4. Copia el comando para el agente que muestra la app, o deja que el servidor MCP use el
    registro directamente.
 
@@ -163,7 +163,9 @@ Variables de entorno opcionales:
 |---|---|
 | `SOCKETKEEPER_REGISTRY` | Leer un `bridges.json` diferente (gana sobre todo lo demás) |
 | `SOCKETKEEPER_DATA_DIR` | Modo portable: registro en `<dir>/bridges.json` (sin definir/vacío = predeterminado de la plataforma) |
-| `SOCKETKEEPER_SSH` | Usar otro binario `ssh` / cliente |
+| `SOCKETKEEPER_SSH` | Usar otro binario `ssh` de Unix (ruta mux / MCP) |
+| `SOCKETKEEPER_CLIENT` | Usar otro cliente `socketkeeper-ssh` de Windows |
+| `SOCKETKEEPER_RELAY_DIR` | Activar el relé de invitado (escenario B) |
 
 ### A5. Verifica (resultados esperados)
 
@@ -362,7 +364,7 @@ sequenceDiagram
 - [ ] Cerrar el puente **en el invitado** hace que la siguiente llamada del host falle de forma segura.
 - [ ] Ningún secreto entra nunca en la carpeta compartida: las solicitudes y los resultados solo transportan comando + salida.
 
-Checklist manual completa (los elementos pendientes están marcados en el log de la feature, L6):
+Checklist manual completa (completada por el usuario en la VM real, log de la feature L10):
 copiar bundle → desbloquear/abrir en el invitado por su VPN → lanzar el watcher → definir
 `SOCKETKEEPER_RELAY_DIR` en el host → `list_bridges` → `run_command hostname` → cerrar en el
 invitado → confirmar fail-closed.
@@ -397,7 +399,8 @@ borrado.
 | `SOCKETKEEPER_REGISTRY` | App + MCP | Gana sobre `SOCKETKEEPER_DATA_DIR` |
 | `SOCKETKEEPER_DATA_DIR` | App + MCP | Directorio de datos portable; sin definir/vacía/solo espacios conserva el predeterminado de la plataforma |
 | `SOCKETKEEPER_RELAY_DIR` | MCP del host | Activa la fusión del transporte `guest-relay` |
-| `SOCKETKEEPER_SSH` | App / MCP (ruta mux) | Sustituye al cliente OpenSSH resuelto |
+| `SOCKETKEEPER_SSH` | App / MCP (ruta mux) | Sustituye al cliente OpenSSH de Unix |
+| `SOCKETKEEPER_CLIENT` | App / MCP (ruta russh de Windows) | Sustituye a `socketkeeper-ssh` |
 
 Constantes del protocolo de relé: heartbeat del registro ≤ 2 s, ventana de frescura del host
 10 s, sondeo del watcher predeterminado 250 ms, límite de captura de salida 100 000 bytes, las
@@ -416,7 +419,7 @@ duplicadas se rechazan.
 | Una llamada del host tiene éxito cuando debería estar revocada | El puente sigue abierto en la app del invitado | Ciérralo en la app del **invitado** (allí vive el master); la configuración del host no puede revocarlo |
 | El watcher sigue publicando 0 puentes | Desapareció el registro del invitado (`purge_stale()` al iniciar la app del invitado) | Es fail-closed por diseño: vuelve a abrir el puente en la app del invitado; el watcher lo detecta en un heartbeat |
 | La app portable abre `ERR_CONNECTION_REFUSED` / `localhost:5173` | El binario de la app se compiló con un simple `cargo build --release` | Recompila con `npm run tauri build -- --no-bundle` y vuelve a copiar `socketkeeper.exe` |
-| Windows: `getsockname failed: Not a socket` | El OpenSSH nativo de Win32 no puede multiplexar | Los builds de Windows usan el transporte `russh` mantenido por la app detrás de un named pipe; si hay una ruta mux en juego, apunta `SOCKETKEEPER_SSH` al `usr\bin\ssh.exe` de Git for Windows |
+| Windows: `getsockname failed: Not a socket` | El OpenSSH nativo de Win32 no puede multiplexar | Los builds de Windows usan el transporte `russh` mantenido por la app detrás de un named pipe; la ruta mux ya no se usa en producción |
 | `socketkeeper-ssh --help` da error | El cliente no tiene flag `--help` | Es lo esperado: imprime el uso por stderr. Usa `--endpoint <endpoint> --ping` para sondear un puente |
 | La carpeta compartida funciona en un solo sentido | El montaje HGFS no está habilitado en ambos sentidos en los ajustes de VMware | Habilita el recurso compartido con lectura/escritura tanto en los ajustes de la VM como en VMware Tools del invitado |
 | Quedan `req-*.json` tras un timeout | El MCP expiró antes de que respondiera el watcher | Inofensivo pero ruidoso: el watcher purga los restos al iniciar y rechaza ids caducados/duplicados; borra los archivos obsoletos manualmente si hace falta |
