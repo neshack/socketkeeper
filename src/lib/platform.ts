@@ -1,9 +1,14 @@
 /**
- * The Windows build hides the native window frame and draws its own controls,
- * the same way the macOS build hides the title. The key users read for
- * shortcuts follows the same split: ⌘ on macOS, Ctrl on Windows.
+ * macOS keeps the native traffic lights and uses ⌘ for shortcuts. Windows and
+ * Linux hide the native frame and draw in-app window controls, using Ctrl.
  */
+export const isMac =
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.userAgent);
+
 export const isWindows =
   typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 
-export const modKey = isWindows ? "Ctrl" : "⌘";
+export const isLinux =
+  typeof navigator !== "undefined" && !isMac && !isWindows;
+
+export const modKey = isMac ? "⌘" : "Ctrl";

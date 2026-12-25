@@ -1,4 +1,4 @@
-import { isWindows } from "./platform";
+import { isLinux, isWindows } from "./platform";
 import type {
   BridgeSnapshot,
   CommandLogEntry,
@@ -353,10 +353,14 @@ export const mockApi = {
   mcpConfig: async (): Promise<McpInfo> => ({
     registryPath: isWindows
       ? "C:\\Users\\you\\AppData\\Roaming\\com.socketkeeper.app\\bridges.json"
-      : "/Users/mac/Library/Application Support/com.socketkeeper.app/bridges.json",
+      : isLinux
+        ? "/home/you/.local/share/com.socketkeeper.app/bridges.json"
+        : "/Users/mac/Library/Application Support/com.socketkeeper.app/bridges.json",
     binaryPath: isWindows
       ? "D:\\Proyectos\\socketkeeper\\mcp\\target\\release\\socketkeeper-mcp.exe"
-      : "/Users/mac/Proyectos/socketkeeper/mcp/target/release/socketkeeper-mcp",
+      : isLinux
+        ? "/home/you/Proyectos/socketkeeper/mcp/target/release/socketkeeper-mcp"
+        : "/Users/mac/Proyectos/socketkeeper/mcp/target/release/socketkeeper-mcp",
     binaryExists: true,
     liveBridges: Object.values(bridges).filter((b) => b.phase === "open").length,
   }),

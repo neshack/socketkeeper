@@ -1168,6 +1168,7 @@ mod tests {
         let script = r#"#!/bin/sh
 sock=""
 op=""
+argv="$*"
 while [ $# -gt 0 ]; do
   case "$1" in
     -S) sock="$2"; shift 2 ;;
@@ -1177,7 +1178,7 @@ while [ $# -gt 0 ]; do
 done
 if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
 if [ "$op" = "check" ]; then if [ -e "$sock" ]; then exit 0; else exit 255; fi; fi
-case "$*" in *PreferredAuthentications=none*) exit 0 ;; esac
+case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
 if [ -n "$sock" ]; then : > "$sock"; sleep 30; fi
 exit 0
 "#;
@@ -1321,6 +1322,7 @@ exit 0
         let script = r#"#!/bin/sh
 sock=""
 op=""
+argv="$*"
 while [ $# -gt 0 ]; do
   case "$1" in
     -S) sock="$2"; shift 2 ;;
@@ -1330,7 +1332,7 @@ while [ $# -gt 0 ]; do
 done
 if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
 if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$*" in *PreferredAuthentications=none*) exit 0 ;; esac
+case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
 [ -x "$SSH_ASKPASS" ] || exit 98
 [ "$("$SSH_ASKPASS")" = "correct horse" ] || exit 99
 : > "$sock"
@@ -1421,6 +1423,7 @@ sleep 30
 echo "$@" >> "{log}"
 sock=""
 op=""
+argv="$*"
 while [ $# -gt 0 ]; do
   case "$1" in
     -S) sock="$2"; shift 2 ;;
@@ -1430,7 +1433,7 @@ while [ $# -gt 0 ]; do
 done
 if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
 if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$*" in *PreferredAuthentications=none*) exit 0 ;; esac
+case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
 [ -x "$SSH_ASKPASS" ] || exit 98
 [ "$("$SSH_ASKPASS")" = "correct horse" ] || exit 99
 : > "$sock"
@@ -1499,7 +1502,7 @@ while [ $# -gt 0 ]; do
 done
 if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
 if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$*" in *PreferredAuthentications=none*) echo "PROBE=session" >> "{log}"; exit 0 ;; esac
+case "$argv" in *PreferredAuthentications=none*) echo "PROBE=session" >> "{log}"; exit 0 ;; esac
 if [ -n "$SSH_ASKPASS" ]; then
   echo "ASKPASS_ENV=set" >> "{log}"
   echo "ASKPASS_MODE=$(ls -ld "$SSH_ASKPASS" | cut -c1-10)" >> "{log}"

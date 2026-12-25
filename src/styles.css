@@ -186,10 +186,10 @@ select {
   gap: 6px;
 }
 
-/* ---------- windows chrome ---------- */
+/* ---------- custom window chrome ---------- */
 
-/* macOS keeps the native traffic lights; Windows draws its own controls, so
-   the titlebar loses the traffic-light gutter and makes room on the right. */
+/* macOS keeps the native traffic lights; Windows and Linux draw their own
+   controls, so the titlebar loses the traffic-light gutter and makes room. */
 [data-platform="windows"] .titlebar {
   padding-left: 12px;
   padding-right: 150px;
