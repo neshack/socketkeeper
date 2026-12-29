@@ -22,6 +22,7 @@ struct Config {
     mode: Mode,
 }
 
+#[cfg(windows)]
 const USAGE: &str = concat!(
     "usage: socketkeeper-ssh --endpoint <endpoint> [--ping | --command <string> | --shell | [--] [command words...]]\n",
     "\n",
@@ -155,6 +156,9 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     if endpoint.is_empty() {
         return Err("missing --endpoint <endpoint>".to_string());
     }
+    if !endpoint.starts_with("socketkeeper-") || endpoint.len() <= "socketkeeper-".len() {
+        return Err("invalid --endpoint <endpoint>: expected socketkeeper-<id>".to_string());
+    }
 
     if !trailing.is_empty() {
         if mode.is_some() {
@@ -209,9 +213,9 @@ mod client {
     use interprocess::local_socket::traits::Stream as _;
     use interprocess::local_socket::{GenericNamespaced, Stream, ToNsName};
     use socketkeeper_lib::bridge_ipc::{
-        KIND_ERROR, KIND_EXIT, KIND_PONG, KIND_REQUEST, KIND_STDERR, KIND_STDIN, KIND_STDOUT,
-        KIND_WINDOW, Request, parse_error, parse_exit, read_frame, request_payload, window_payload,
-        write_frame,
+        KIND_ERROR, KIND_EXIT, KIND_PONG, KIND_REQUEST, KIND_STDERR, KIND_STDIN, KIND_STDIN_EOF,
+        KIND_STDOUT, KIND_WINDOW, Request, parse_error, parse_exit, read_frame, request_payload,
+        window_payload, write_frame,
     };
 
     use super::{Config, Mode, key_bytes, remote_exit_code};
@@ -350,21 +354,22 @@ mod client {
             let mut buffer = [0u8; 8192];
             loop {
                 match stdin.read(&mut buffer) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        let _ = write_frame(&mut writer, KIND_STDIN_EOF, b"");
+                        break;
+                    }
                     Ok(count) => {
                         if write_frame(&mut writer, KIND_STDIN, &buffer[..count]).is_err() {
                             break;
                         }
                     }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            // Best-effort half-close at stdin EOF: the synchronous
-            // interprocess Stream exposes no shutdown(Write), and named
-            // pipes cannot be portably half-closed, so there is nothing
-            // to signal here. Ending the thread only drops this cloned
-            // handle; the connection stays open for relayed output until
-            // the remote shell exits or the bridge disconnects.
+            // Signal stdin EOF via `KIND_STDIN_EOF` while keeping the named
+            // pipe open so relayed output and the exit frame continue to
+            // arrive until the remote command finishes or the bridge closes.
         })
     }
 
@@ -571,7 +576,31 @@ mod tests {
 
     #[test]
     fn duplicate_endpoint_is_a_usage_error() {
-        assert!(parse_args(&args(&["--endpoint", "a", "--endpoint", "b", "--ping"])).is_err());
+        assert!(
+            parse_args(&args(&[
+                "--endpoint",
+                "socketkeeper-a",
+                "--endpoint",
+                "socketkeeper-b",
+                "--ping"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn arbitrary_pipe_endpoint_is_rejected() {
+        assert!(
+            parse_args(&args(&[
+                "--endpoint",
+                r"\\.\pipe\openssh-ssh-agent",
+                "--ping"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(&args(&["--endpoint", "other-pipe", "--ping"])).is_err());
+        assert!(parse_args(&args(&["--endpoint", "socketkeeper-", "--ping"])).is_err());
+        assert!(parse_args(&args(&["--endpoint", r"\\.\pipe\socketkeeper-", "--ping"])).is_err());
     }
 
     #[test]

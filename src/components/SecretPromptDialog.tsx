@@ -203,7 +203,10 @@ export function SecretPromptDialog({
               <button
                 type="button"
                 aria-pressed={source === "profile-password"}
-                onClick={() => setSource("profile-password")}
+                onClick={() => {
+                  setSource("profile-password");
+                  setValue("");
+                }}
                 disabled={busy}
               >
                 <Icon name="key" size={13} />
@@ -222,7 +225,10 @@ export function SecretPromptDialog({
                 <button
                   type="button"
                   aria-pressed={source === "stored-secret"}
-                  onClick={() => setSource("stored-secret")}
+                  onClick={() => {
+                    setSource("stored-secret");
+                    setValue("");
+                  }}
                   disabled={busy}
                 >
                   <Icon name="shield" size={13} />

@@ -1,9 +1,9 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isWindows } from "../lib/platform";
+import { isMac } from "../lib/platform";
 
 /**
- * Minimize / maximize / close for the undecorated Windows window. Rendered on
- * every screen because there is no native frame to fall back on.
+ * Minimize / maximize / close for the undecorated Windows and Linux windows.
+ * Rendered on every screen because there is no native frame to fall back on.
  *
  * In the dev mock (a plain browser) there is no Tauri window: the calls fail
  * and are swallowed so the UI can still be rendered and reviewed.
@@ -17,7 +17,7 @@ function call(action: (window: ReturnType<typeof getCurrentWindow>) => Promise<v
 }
 
 export function WindowControls() {
-  if (!isWindows) return null;
+  if (isMac) return null;
 
   return (
     <div className="window-controls">

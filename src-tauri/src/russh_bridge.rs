@@ -21,15 +21,15 @@ use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, client};
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::bridge::SecretRequests;
 use crate::bridge_ipc::{
-    KIND_ERROR, KIND_EXIT, KIND_PONG, KIND_REQUEST, KIND_STDERR, KIND_STDIN, KIND_STDOUT,
-    KIND_WINDOW, Request, error_payload, parse_request, parse_window, read_frame_async,
-    request_payload, write_frame_async,
+    KIND_ERROR, KIND_EXIT, KIND_PONG, KIND_REQUEST, KIND_STDERR, KIND_STDIN, KIND_STDIN_EOF,
+    KIND_STDOUT, KIND_WINDOW, Request, error_payload, parse_request, parse_window,
+    read_frame_async, request_payload, write_frame_async,
 };
 use crate::command_log::{CommandAudit, CommandLogEntry};
 use crate::error::AppError;
@@ -160,11 +160,12 @@ pub enum KnownHostsDecision {
 /// closed by counting as host-matching instead of being learned past.
 /// `@cert-authority` lines are skipped.
 ///
-/// Precedence fails closed: any host-matching `@revoked` line rejects
-/// regardless of the presented key, then a same-algorithm blob
-/// mismatch, then an exact match, else unknown (learn). A different
-/// algorithm alone is not a mismatch: a host may learn an additional
-/// key type (OpenSSH-compatible, and the pre-existing behaviour).
+/// Precedence fails closed: an exact `@revoked` match (`entry_algorithm
+/// == algorithm && entry_blob == blob`) rejects regardless of other
+/// lines; otherwise an exact match accepts (allowing multi-key rotation);
+/// otherwise any non-revoked host-matching entry returns `Mismatch` (so
+/// an attacker cannot switch algorithms on an already-known host); else
+/// `Unknown` (learn).
 pub fn evaluate_known_hosts(
     content: &str,
     host: &str,
@@ -173,7 +174,7 @@ pub fn evaluate_known_hosts(
     blob: &str,
 ) -> KnownHostsDecision {
     let mut accepted = false;
-    let mut mismatch = false;
+    let mut host_known = false;
     let mut revoked = false;
 
     for line in content.lines() {
@@ -204,23 +205,23 @@ pub fn evaluate_known_hosts(
             continue;
         }
         if is_revoked {
-            revoked = true;
+            if entry_algorithm == algorithm && entry_blob == blob {
+                revoked = true;
+            }
             continue;
         }
-        let key_matches = entry_algorithm == algorithm && entry_blob == blob;
-        if key_matches {
+        host_known = true;
+        if entry_algorithm == algorithm && entry_blob == blob {
             accepted = true;
-        } else if entry_algorithm == algorithm {
-            mismatch = true;
         }
     }
 
     if revoked {
         KnownHostsDecision::Revoked
-    } else if mismatch {
-        KnownHostsDecision::Mismatch
     } else if accepted {
         KnownHostsDecision::Accept
+    } else if host_known {
+        KnownHostsDecision::Mismatch
     } else {
         KnownHostsDecision::Unknown
     }
@@ -468,7 +469,11 @@ pub async fn connect(
         known_hosts_path: known_hosts_path(),
         reason: Arc::clone(&reason),
     };
-    let config = Arc::new(client::Config::default());
+    let config = Arc::new(client::Config {
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..client::Config::default()
+    });
     // One deadline covers the TCP/banner handshake, host-key check, and
     // every authenticate step: timing out only the connect would let a
     // stuck auth hang the open far past CONNECT_TIMEOUT. The timeout
@@ -705,13 +710,13 @@ fn pty_params(request: &Request) -> (String, u32, u32) {
         .to_string();
     (
         term,
-        clamp_dimension(request.cols, 120),
-        clamp_dimension(request.rows, 40),
+        clamp_dimension(request.cols, 120, 20),
+        clamp_dimension(request.rows, 40, 1),
     )
 }
 
-fn clamp_dimension(value: Option<u32>, default: u32) -> u32 {
-    value.unwrap_or(default).clamp(1, 1000)
+fn clamp_dimension(value: Option<u32>, default: u32, min: u32) -> u32 {
+    value.unwrap_or(default).clamp(min, 1000)
 }
 
 async fn handle_connection(
@@ -738,7 +743,11 @@ async fn handle_connection(
     };
     match request.op.as_str() {
         "ping" => {
-            let _ = write_frame_async(&mut writer, KIND_PONG, b"").await;
+            if session.is_closed() {
+                send_error(&mut writer, "the bridge session is closed").await;
+            } else {
+                let _ = write_frame_async(&mut writer, KIND_PONG, b"").await;
+            }
         }
         "exec" => {
             let Some(command) = &request.command else {
@@ -763,6 +772,70 @@ async fn handle_connection(
             send_error(&mut writer, "unknown operation").await;
         }
     }
+}
+
+enum StdinInput {
+    Data(Vec<u8>),
+    Eof,
+}
+
+/// Pumps client stdin/window frames into channels so session select loops
+/// never have to cancel a partially-read frame, and signals `disconnect_rx`
+/// when the client pipe closes.
+fn spawn_input_pump<R>(
+    mut reader: R,
+) -> (
+    mpsc::Receiver<StdinInput>,
+    mpsc::Receiver<(u32, u32)>,
+    watch::Receiver<bool>,
+    JoinHandle<()>,
+)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let (stdin_tx, stdin_rx) = mpsc::channel::<StdinInput>(32);
+    let (window_tx, window_rx) = mpsc::channel::<(u32, u32)>(32);
+    let (disconnect_tx, disconnect_rx) = watch::channel(false);
+    let pump = tokio::spawn(async move {
+        loop {
+            match read_frame_async(&mut reader).await {
+                Ok(Some(frame)) if frame.kind == KIND_STDIN => {
+                    if stdin_tx
+                        .send(StdinInput::Data(frame.payload))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Some(frame)) if frame.kind == KIND_STDIN_EOF => {
+                    if stdin_tx.send(StdinInput::Eof).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Some(frame)) if frame.kind == KIND_WINDOW => {
+                    if let Ok(size) = parse_window(&frame.payload) {
+                        if window_tx.send(size).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        let _ = disconnect_tx.send(true);
+    });
+    (stdin_rx, window_rx, disconnect_rx, pump)
+}
+
+fn exec_secret_preview(command: &str, output_preview: &str) -> String {
+    let cmd = sanitize_text(command.as_bytes(), 100);
+    let combined = if output_preview.is_empty() {
+        format!("$ {cmd}")
+    } else {
+        format!("$ {cmd} | {output_preview}")
+    };
+    sanitize_text(combined.as_bytes(), SECRET_TEXT_MAX)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -805,30 +878,7 @@ async fn run_exec<R, W>(
         return;
     }
 
-    // Pump client stdin/window frames into channels so the select loop
-    // never has to cancel a partially-read frame (same pattern as shell).
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(32);
-    let (window_tx, mut window_rx) = mpsc::channel::<(u32, u32)>(32);
-    let pump = tokio::spawn(async move {
-        let mut reader = reader;
-        loop {
-            match read_frame_async(&mut reader).await {
-                Ok(Some(frame)) if frame.kind == KIND_STDIN => {
-                    if stdin_tx.send(frame.payload).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Some(frame)) if frame.kind == KIND_WINDOW => {
-                    if let Ok(size) = parse_window(&frame.payload) {
-                        if window_tx.send(size).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
-    });
+    let (mut stdin_rx, mut window_rx, mut disconnect_rx, pump) = spawn_input_pump(reader);
 
     let mut exit_code: i64 = -1;
     // `Eof` and `Close` can arrive before `ExitStatus` (a command that
@@ -836,6 +886,8 @@ async fn run_exec<R, W>(
     // neither ends the read loop: they only start a bounded drain that
     // keeps waiting for the status without risking a hang on a server that
     // never sends one.
+    let drain_sleep = tokio::time::sleep(EXIT_DRAIN_TIMEOUT);
+    tokio::pin!(drain_sleep);
     let mut draining = false;
     let mut stdin_open = true;
     let mut window_open = true;
@@ -846,17 +898,16 @@ async fn run_exec<R, W>(
         tokio::select! {
             incoming = stdin_rx.recv(), if stdin_open => {
                 match incoming {
-                    Some(data) => {
+                    Some(StdinInput::Data(data)) => {
                         if channel.data(data.as_slice()).await.is_err() {
                             break 'exec_loop;
                         }
                     }
+                    Some(StdinInput::Eof) => {
+                        let _ = channel.eof().await;
+                    }
                     None => {
                         stdin_open = false;
-                        // Deliberately no channel.eof() in exec mode: the
-                        // gate may still write an approved secret into the
-                        // channel after the client stdin has ended (the MCP
-                        // spawns with null stdin).
                     }
                 }
             }
@@ -865,8 +916,8 @@ async fn run_exec<R, W>(
                     Some((cols, rows)) => {
                         let _ = channel
                             .window_change(
-                                clamp_dimension(Some(cols), 120),
-                                clamp_dimension(Some(rows), 40),
+                                clamp_dimension(Some(cols), 120, 20),
+                                clamp_dimension(Some(rows), 40, 1),
                                 0,
                                 0,
                             )
@@ -875,7 +926,7 @@ async fn run_exec<R, W>(
                     None => window_open = false,
                 }
             }
-            _ = tokio::time::sleep(EXIT_DRAIN_TIMEOUT), if draining => {
+            _ = &mut drain_sleep, if draining => {
                 break 'exec_loop;
             }
             message = channel.wait() => {
@@ -911,8 +962,9 @@ async fn run_exec<R, W>(
                                     }
                                     continue 'exec_loop;
                                 };
+                                let preview = exec_secret_preview(command, &gate.preview());
                                 let Some((id, mut receiver)) =
-                                    secrets.register(&prompt, &gate.preview())
+                                    secrets.register(&prompt, &preview)
                                 else {
                                     audit.secret_denied();
                                     let buffered = out_redactor.apply(&gate.resolve_denied());
@@ -925,9 +977,15 @@ async fn run_exec<R, W>(
                                     }
                                     continue 'exec_loop;
                                 };
-                                let decision =
-                                    drain_for_decision(&mut channel, writer, &mut gate, &mut err_redactor, &mut receiver)
-                                        .await;
+                                let decision = drain_for_decision(
+                                    &mut channel,
+                                    writer,
+                                    &mut gate,
+                                    &mut err_redactor,
+                                    &mut receiver,
+                                    &mut disconnect_rx,
+                                )
+                                .await;
                                 secrets.discard(&id);
                                 match decision {
                                     SecretDecision::Approved(secret) => {
@@ -998,7 +1056,14 @@ async fn run_exec<R, W>(
                         exit_code = i64::from(exit_status);
                         break 'exec_loop;
                     }
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) => draining = true,
+                    Some(ChannelMsg::Eof | ChannelMsg::Close) => {
+                        if !draining {
+                            draining = true;
+                            drain_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + EXIT_DRAIN_TIMEOUT);
+                        }
+                    }
                     Some(_) => {}
                     None => break 'exec_loop,
                 }
@@ -1096,10 +1161,6 @@ impl SecretGate {
         self.pending
     }
 
-    pub fn prompt(&self) -> &str {
-        &self.prompt
-    }
-
     /// The last forwarded output, sanitized to a single line.
     pub fn preview(&self) -> String {
         sanitize_text(&self.recent, SECRET_TEXT_MAX)
@@ -1144,8 +1205,8 @@ impl SecretGate {
             self.prompt = sanitize_text(&haystack[line_start..], SECRET_TEXT_MAX);
             self.buffer.clear();
             self.buffer.extend_from_slice(&chunk[prefix_in_chunk..]);
-            self.trim_buffer();
             self.prompt_end_offset = match_end.saturating_sub(tail_len + prefix_in_chunk);
+            self.trim_buffer();
             self.pending = true;
             self.set_tail(&haystack);
             return Inspection::Pending {
@@ -1199,6 +1260,7 @@ impl SecretGate {
         if self.buffer.len() > SECRET_BUFFER_CAP {
             let excess = self.buffer.len() - SECRET_BUFFER_CAP;
             self.buffer.drain(..excess);
+            self.prompt_end_offset = self.prompt_end_offset.saturating_sub(excess);
         }
     }
 
@@ -1234,22 +1296,29 @@ impl Default for SecretGate {
 /// `min_end` (bytes already judged when they arrived). A pattern followed by
 /// a newline is on a completed line and does not count: only output that
 /// ends while the prompt is still open can be a live prompt.
-/// Replaces every occurrence of an approved secret in remote output with a
+fn longest_secret_at<'a>(slice: &[u8], secrets: &'a [Zeroizing<Vec<u8>>]) -> Option<&'a [u8]> {
+    secrets
+        .iter()
+        .filter(|secret| !secret.is_empty() && slice.starts_with(secret.as_slice()))
+        .max_by_key(|secret| secret.len())
+        .map(|secret| secret.as_slice())
+}
+
+/// Replaces every occurrence of any approved secret in remote output with a
 /// fixed mask, so an echo cannot hand the value back to the agent.
-fn redact_bytes(data: &[u8], secret: Option<&[u8]>) -> Vec<u8> {
-    let Some(secret) = secret else {
-        return data.to_vec();
-    };
-    if secret.is_empty()
-        || secret.len() > data.len()
-        || !data.windows(secret.len()).any(|w| w == secret)
-    {
+fn redact_bytes(data: &[u8], secrets: &[Zeroizing<Vec<u8>>]) -> Vec<u8> {
+    let has_match = secrets.iter().any(|secret| {
+        !secret.is_empty()
+            && secret.len() <= data.len()
+            && data.windows(secret.len()).any(|w| w == secret.as_slice())
+    });
+    if !has_match {
         return data.to_vec();
     }
     let mut out = Vec::with_capacity(data.len());
     let mut index = 0;
     while index < data.len() {
-        if data[index..].starts_with(secret) {
+        if let Some(secret) = longest_secret_at(&data[index..], secrets) {
             out.extend_from_slice(b"********");
             index += secret.len();
         } else {
@@ -1261,70 +1330,64 @@ fn redact_bytes(data: &[u8], secret: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// Stateful version of [`redact_bytes`] for streamed output: an echo of
-/// the secret split across two chunks would slip past a per-chunk mask, so
-/// the last `secret.len() - 1` bytes are withheld until the next chunk (or
-/// [`StreamRedactor::flush`] at session end) shows whether they complete
-/// the secret.
+/// any approved secret split across two chunks would slip past a per-chunk
+/// mask, so the last `max_secret_len - 1` bytes are withheld until the next
+/// chunk (or [`StreamRedactor::flush`] at session end) shows whether they
+/// complete a secret.
 #[derive(Default)]
 struct StreamRedactor {
-    secret: Option<Zeroizing<Vec<u8>>>,
+    secrets: Vec<Zeroizing<Vec<u8>>>,
     tail: Vec<u8>,
 }
 
 impl StreamRedactor {
     fn set_secret(&mut self, secret: Vec<u8>) -> Vec<u8> {
-        // The withheld tail belongs to the previous secret's era: flush it
-        // (masked under the old secret) instead of dropping safe output
-        // when a second approval replaces the first.
+        // The withheld tail belongs to the prior secret set: flush it
+        // (masked under all secrets approved so far) before adding the
+        // new secret so previously-approved secrets stay redacted.
         let flushed = self.flush();
-        self.secret = Some(Zeroizing::new(secret));
-        self.tail.clear();
+        if !secret.is_empty()
+            && !self
+                .secrets
+                .iter()
+                .any(|existing| existing.as_slice() == secret.as_slice())
+        {
+            self.secrets.push(Zeroizing::new(secret));
+        }
         flushed
     }
 
     fn apply(&mut self, data: &[u8]) -> Vec<u8> {
-        let Some(secret) = self.secret.as_deref() else {
-            return data.to_vec();
-        };
-        if secret.is_empty() {
+        let max_len = self.secrets.iter().map(|s| s.len()).max().unwrap_or(0);
+        if max_len == 0 {
             return data.to_vec();
         }
         let mut buf = std::mem::take(&mut self.tail);
         buf.extend_from_slice(data);
-        let safe_end = buf.len().saturating_sub(secret.len() - 1);
+        let safe_end = buf.len().saturating_sub(max_len - 1);
         let mut out = Vec::with_capacity(buf.len());
-        let mut tail_start = safe_end;
         let mut index = 0;
-        while index < buf.len() {
-            if buf[index..].starts_with(secret) {
-                if index >= safe_end {
-                    tail_start = index;
-                    break;
-                }
+        while index < safe_end {
+            if let Some(secret) = longest_secret_at(&buf[index..], &self.secrets) {
                 out.extend_from_slice(b"********");
                 index += secret.len();
-                if index > tail_start {
-                    tail_start = index;
-                }
-                continue;
-            }
-            if index < safe_end {
+            } else {
                 out.push(buf[index]);
+                index += 1;
             }
-            index += 1;
         }
-        self.tail = buf[tail_start.min(buf.len())..].to_vec();
+        self.tail = buf[index.min(buf.len())..].to_vec();
         out
     }
 
-    /// Forwards whatever is still withheld at session end: a complete
-    /// secret is masked, an incomplete prefix was never the secret and
-    /// goes out as-is.
+    /// Forwards whatever is still withheld at session end: any complete
+    /// approved secret is masked, while an incomplete prefix goes out as-is.
     fn flush(&mut self) -> Vec<u8> {
         let tail = std::mem::take(&mut self.tail);
-        match self.secret.as_deref() {
-            Some(secret) if !secret.is_empty() => redact_bytes(&tail, Some(secret)),
-            _ => tail,
+        if self.secrets.is_empty() {
+            tail
+        } else {
+            redact_bytes(&tail, &self.secrets)
         }
     }
 }
@@ -1392,10 +1455,8 @@ fn sanitize_text(bytes: &[u8], max_chars: usize) -> String {
 /// receives whatever the human decided at resolution time and nothing else.
 pub struct PendingSecret {
     pub profile_id: String,
-    pub profile_label: String,
     pub payload: SecretRequestPayload,
     pub responder: oneshot::Sender<Option<Zeroizing<String>>>,
-    pub created_at: i64,
 }
 
 /// The registry shared by a bridge's session tasks and the IPC command that
@@ -1432,10 +1493,8 @@ pub fn register_secret(
             payload.id.clone(),
             PendingSecret {
                 profile_id: profile_id.to_string(),
-                profile_label: profile_label.to_string(),
                 payload: payload.clone(),
                 responder,
-                created_at,
             },
         );
     }
@@ -1585,19 +1644,25 @@ async fn await_secret_decision(
 /// Holds the shell while the human decides, still buffering whatever the
 /// remote prints so the session does not stall on a full window. Agent stdin
 /// is deliberately not drained here: nothing the agent types may race the
-/// secret the human is about to approve.
+/// secret the human is about to approve. If the IPC client disconnects while
+/// waiting, the request is cancelled immediately so no secret is injected
+/// unsupervised.
 async fn drain_for_decision<W>(
     channel: &mut russh::Channel<client::Msg>,
     writer: &mut W,
     gate: &mut SecretGate,
     redactor: &mut StreamRedactor,
     receiver: &mut oneshot::Receiver<Option<Zeroizing<String>>>,
+    disconnect_rx: &mut watch::Receiver<bool>,
 ) -> SecretDecision
 where
     W: AsyncWrite + Unpin,
 {
     let deadline = tokio::time::Instant::now() + SECRET_TIMEOUT;
     loop {
+        if *disconnect_rx.borrow() {
+            return SecretDecision::Ended(None);
+        }
         tokio::select! {
             message = channel.wait() => {
                 match message {
@@ -1626,6 +1691,9 @@ where
                     Some(secret) => SecretDecision::Approved(secret),
                     None => SecretDecision::Denied,
                 };
+            }
+            _ = disconnect_rx.changed() => {
+                return SecretDecision::Ended(None);
             }
         }
     }
@@ -1668,32 +1736,12 @@ async fn run_shell<R, W>(
         return;
     }
 
-    // Pump client stdin/window frames into channels so the select loop
-    // below never has to cancel a partially-read frame.
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(32);
-    let (window_tx, mut window_rx) = mpsc::channel::<(u32, u32)>(32);
-    let pump = tokio::spawn(async move {
-        let mut reader = reader;
-        loop {
-            match read_frame_async(&mut reader).await {
-                Ok(Some(frame)) if frame.kind == KIND_STDIN => {
-                    if stdin_tx.send(frame.payload).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Some(frame)) if frame.kind == KIND_WINDOW => {
-                    if let Ok(size) = parse_window(&frame.payload) {
-                        if window_tx.send(size).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
-    });
+    let (mut stdin_rx, mut window_rx, mut disconnect_rx, pump) = spawn_input_pump(reader);
 
     let mut exit_code: i64 = -1;
+    let drain_sleep = tokio::time::sleep(EXIT_DRAIN_TIMEOUT);
+    tokio::pin!(drain_sleep);
+    let mut draining = false;
     let mut stdin_open = true;
     let mut window_open = true;
     let mut gate = SecretGate::new();
@@ -1707,10 +1755,13 @@ async fn run_shell<R, W>(
         tokio::select! {
             incoming = stdin_rx.recv(), if stdin_open => {
                 match incoming {
-                    Some(data) => {
+                    Some(StdinInput::Data(data)) => {
                         if channel.data(data.as_slice()).await.is_err() {
                             break;
                         }
+                    }
+                    Some(StdinInput::Eof) => {
+                        let _ = channel.eof().await;
                     }
                     None => {
                         stdin_open = false;
@@ -1723,8 +1774,8 @@ async fn run_shell<R, W>(
                     Some((cols, rows)) => {
                         let _ = channel
                             .window_change(
-                                clamp_dimension(Some(cols), 120),
-                                clamp_dimension(Some(rows), 40),
+                                clamp_dimension(Some(cols), 120, 20),
+                                clamp_dimension(Some(rows), 40, 1),
                                 0,
                                 0,
                             )
@@ -1732,6 +1783,9 @@ async fn run_shell<R, W>(
                     }
                     None => window_open = false,
                 }
+            }
+            _ = &mut drain_sleep, if draining => {
+                break;
             }
             message = channel.wait() => {
                 match message {
@@ -1787,9 +1841,15 @@ async fn run_shell<R, W>(
                                     }
                                     continue;
                                 };
-                                let decision =
-                                    drain_for_decision(&mut channel, writer, &mut gate, &mut err_redactor, &mut receiver)
-                                        .await;
+                                let decision = drain_for_decision(
+                                    &mut channel,
+                                    writer,
+                                    &mut gate,
+                                    &mut err_redactor,
+                                    &mut receiver,
+                                    &mut disconnect_rx,
+                                )
+                                .await;
                                 secrets.discard(&id);
                                 match decision {
                                     SecretDecision::Approved(secret) => {
@@ -1863,9 +1923,16 @@ async fn run_shell<R, W>(
                         break;
                     }
                     // Same ordering as exec: eof/close may precede the exit
-                    // status, so keep reading until the channel reports one
-                    // or closes for good.
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) => {}
+                    // status, so keep reading under a bounded drain until the
+                    // channel reports one or the timeout fires.
+                    Some(ChannelMsg::Eof | ChannelMsg::Close) => {
+                        if !draining {
+                            draining = true;
+                            drain_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + EXIT_DRAIN_TIMEOUT);
+                        }
+                    }
                     None => break,
                     Some(_) => {}
                 }
@@ -1961,11 +2028,11 @@ mod tests {
     }
 
     #[test]
-    fn a_different_algorithm_for_the_host_is_learned_not_rejected() {
-        let content = format!("example.com ssh-rsa AAAArsablob\n");
+    fn algorithm_switching_mitm_is_rejected_as_mismatch() {
+        let content = "example.com ssh-rsa AAAArsablob\n".to_string();
         assert_eq!(
             evaluate_known_hosts(&content, "example.com", 22, ALGO, BLOB),
-            KnownHostsDecision::Unknown
+            KnownHostsDecision::Mismatch
         );
     }
 
@@ -2066,20 +2133,40 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_revoked_line_rejects_even_when_another_line_accepts() {
-        let content = format!("*.example.com {ALGO} {BLOB}\n@revoked * {ALGO} AAAAdifferent\n");
+    fn revoked_with_non_matching_key_still_accepts_and_matching_revokes() {
+        let non_matching =
+            format!("*.example.com {ALGO} {BLOB}\n@revoked * {ALGO} AAAAdifferent\n");
         assert_eq!(
-            evaluate_known_hosts(&content, "sub.example.com", 22, ALGO, BLOB),
+            evaluate_known_hosts(&non_matching, "sub.example.com", 22, ALGO, BLOB),
+            KnownHostsDecision::Accept
+        );
+
+        let revoked_other_algo =
+            format!("*.example.com {ALGO} {BLOB}\n@revoked * ssh-rsa AAAArsablob\n");
+        assert_eq!(
+            evaluate_known_hosts(&revoked_other_algo, "sub.example.com", 22, ALGO, BLOB),
+            KnownHostsDecision::Accept
+        );
+
+        let matching = format!("*.example.com {ALGO} {BLOB}\n@revoked * {ALGO} {BLOB}\n");
+        assert_eq!(
+            evaluate_known_hosts(&matching, "sub.example.com", 22, ALGO, BLOB),
             KnownHostsDecision::Revoked
         );
     }
 
     #[test]
-    fn mismatch_wins_over_an_accepting_line() {
-        let content = format!("example.com {ALGO} {BLOB}\nexample.com {ALGO} AAAAdifferent\n");
+    fn multi_key_rotation_accepts_when_any_entry_matches() {
+        let same_algo = format!("example.com {ALGO} {BLOB}\nexample.com {ALGO} AAAAdifferent\n");
         assert_eq!(
-            evaluate_known_hosts(&content, "example.com", 22, ALGO, BLOB),
-            KnownHostsDecision::Mismatch
+            evaluate_known_hosts(&same_algo, "example.com", 22, ALGO, BLOB),
+            KnownHostsDecision::Accept
+        );
+
+        let rotated_algo = format!("example.com ssh-rsa AAAArsablob\nexample.com {ALGO} {BLOB}\n");
+        assert_eq!(
+            evaluate_known_hosts(&rotated_algo, "example.com", 22, ALGO, BLOB),
+            KnownHostsDecision::Accept
         );
     }
 
@@ -2097,7 +2184,10 @@ mod tests {
         req.term = Some("screen-256color".to_string());
         req.cols = Some(0);
         req.rows = Some(5000);
-        assert_eq!(pty_params(&req), ("screen-256color".to_string(), 1, 1000));
+        assert_eq!(pty_params(&req), ("screen-256color".to_string(), 20, 1000));
+        req.cols = Some(1);
+        req.rows = Some(0);
+        assert_eq!(pty_params(&req), ("screen-256color".to_string(), 20, 1));
         req.term = Some(String::new());
         req.cols = Some(80);
         req.rows = Some(24);
@@ -2221,10 +2311,10 @@ mod tests {
     fn an_echoed_secret_is_masked_before_reaching_the_agent() {
         let secret = b"correct horse";
         let echoed = b"Password: correct horse\r\nwelcome\r\n";
-        let masked = redact_bytes(echoed, Some(secret));
+        let masked = redact_bytes(echoed, &[Zeroizing::new(secret.to_vec())]);
         assert!(!masked.windows(secret.len()).any(|w| w == secret));
         assert_eq!(masked, b"Password: ********\r\nwelcome\r\n".to_vec());
-        assert_eq!(redact_bytes(echoed, None), echoed.to_vec());
+        assert_eq!(redact_bytes(echoed, &[]), echoed.to_vec());
     }
 
     #[test]
@@ -2317,13 +2407,53 @@ mod tests {
     }
 
     #[test]
-    fn rotating_the_secret_flushes_the_withheld_tail_per_stream() {
-        let mut out = StreamRedactor::default();
-        out.set_secret(b"first secret".to_vec());
-        let prefix = out.apply(b"tail data ABC");
-        let flushed = out.set_secret(b"second secret".to_vec());
-        assert_eq!(prefix, b"ta".to_vec());
-        assert_eq!(flushed, b"il data ABC".to_vec());
+    fn two_approved_secrets_are_both_redacted() {
+        let mut redactor = StreamRedactor::default();
+        redactor.set_secret(b"first-secret".to_vec());
+        redactor.set_secret(b"second-secret-longer".to_vec());
+
+        let mut out = redactor.apply(b"one=first-");
+        out.extend(redactor.apply(b"secret two=second-secret-"));
+        out.extend(redactor.apply(b"longer end"));
+        out.extend(redactor.flush());
+
+        assert!(!out.windows(12).any(|w| w == b"first-secret"));
+        assert!(!out.windows(20).any(|w| w == b"second-secret-longer"));
+        assert_eq!(out, b"one=******** two=******** end".to_vec());
+    }
+
+    #[test]
+    fn trim_buffer_adjusts_prompt_end_offset() {
+        let mut gate = SecretGate::new();
+        // Prompt length 16 ("Enter password: "), prompt_end_offset = 15.
+        gate.inspect(b"Enter password: ");
+        // Add "\nAFTER\n" followed by enough padding to trigger an 8-byte trim.
+        // Without adjusting prompt_end_offset by `excess`, offset 15 would skip
+        // past the first '\n' and drop "AFTER\n".
+        let mut mid = b"\nAFTER\n".to_vec();
+        mid.extend(std::iter::repeat_n(b'x', SECRET_BUFFER_CAP - 15));
+        gate.inspect(&mid);
+        let remainder = gate.resolve_approved();
+        assert!(
+            remainder.starts_with(b"AFTER\n"),
+            "got {:?}",
+            &remainder[..remainder.len().min(32)]
+        );
+        assert_eq!(remainder.len(), 6 + (SECRET_BUFFER_CAP - 15));
+    }
+
+    #[test]
+    fn exec_secret_preview_prepends_command_and_truncates_safely() {
+        assert_eq!(exec_secret_preview("sudo id", ""), "$ sudo id");
+        assert_eq!(
+            exec_secret_preview("sudo\napt\tupdate", "checking packages"),
+            "$ sudo apt update | checking packages"
+        );
+        let long_cmd = "x".repeat(300);
+        let preview = exec_secret_preview(&long_cmd, "output");
+        assert!(preview.starts_with("$ "));
+        assert!(preview.contains("| output"));
+        assert!(preview.chars().count() <= SECRET_TEXT_MAX);
     }
 
     #[test]

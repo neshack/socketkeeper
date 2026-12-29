@@ -14,6 +14,13 @@ use crate::model::{KeyRecord, Profile, SecretRecord, VaultCreated, VaultStatus};
 const VAULT_VERSION_V1: u32 = 1;
 const VAULT_VERSION_V2: u32 = 2;
 
+const MIN_KDF_M_COST_KIB: u32 = 8;
+const MAX_KDF_M_COST_KIB: u32 = 524_288;
+const MIN_KDF_T_COST: u32 = 1;
+const MAX_KDF_T_COST: u32 = 20;
+const MIN_KDF_P_COST: u32 = 1;
+const MAX_KDF_P_COST: u32 = 16;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KdfRecord {
@@ -74,7 +81,7 @@ pub struct VaultFileV2 {
     pub ciphertext_b64: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Store {
     #[serde(default)]
@@ -88,6 +95,27 @@ pub struct Store {
     /// re-saved with the field on the next mutation.
     #[serde(default)]
     pub secrets: Vec<SecretRecord>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Store")
+            .field("profiles", &self.profiles)
+            .field(
+                "keys",
+                &format_args!("<redacted: {} item(s)>", self.keys.len()),
+            )
+            .field(
+                "passwords",
+                &format_args!("<redacted: {} item(s)>", self.passwords.len()),
+            )
+            .field(
+                "secrets",
+                &format_args!("<redacted: {} item(s)>", self.secrets.len()),
+            )
+            .finish()
+    }
 }
 
 impl Store {
@@ -145,18 +173,15 @@ impl Vault {
         &self.path
     }
 
-    pub fn status(&self) -> VaultStatus {
-        let (unlocked, profile_count, key_count, session_has_recovery) = {
-            let guard = self.session.lock().ok();
-            match guard.as_ref().and_then(|g| g.as_ref()) {
-                Some(s) => (
-                    true,
-                    s.store.profiles.len(),
-                    s.store.keys.len(),
-                    Some(s.recovery_slot.is_some()),
-                ),
-                None => (false, 0, 0, None),
-            }
+    fn status_from_session(&self, session: Option<&Session>) -> VaultStatus {
+        let (unlocked, profile_count, key_count, session_has_recovery) = match session {
+            Some(s) => (
+                true,
+                s.store.profiles.len(),
+                s.store.keys.len(),
+                Some(s.recovery_slot.is_some()),
+            ),
+            None => (false, 0, 0, None),
         };
 
         let exists = self.path.exists();
@@ -185,6 +210,11 @@ impl Vault {
         }
     }
 
+    pub fn status(&self) -> VaultStatus {
+        let guard = self.session.lock().ok();
+        self.status_from_session(guard.as_ref().and_then(|g| g.as_ref()))
+    }
+
     pub fn create(&self, password: &str) -> Result<VaultCreated, AppError> {
         self.create_with_params(password, KdfParams::default())
     }
@@ -194,9 +224,14 @@ impl Vault {
         password: &str,
         params: KdfParams,
     ) -> Result<VaultCreated, AppError> {
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| AppError::Store("vault lock poisoned".into()))?;
         if self.path.exists() {
             return Err(AppError::VaultExists);
         }
+        let params = validate_kdf_params(params)?;
         if password.chars().count() < 8 {
             return Err(AppError::Store(
                 "the master password needs at least 8 characters".into(),
@@ -222,30 +257,31 @@ impl Vault {
             store: Store::default(),
         };
         self.persist(&session)?;
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| AppError::Store("vault lock poisoned".into()))?;
         *guard = Some(session);
-        drop(guard);
+        let status = self.status_from_session(guard.as_ref());
 
         Ok(VaultCreated {
-            status: self.status(),
+            status,
             recovery_key: formatted_recovery.to_string(),
         })
     }
 
     pub fn unlock(&self, password: &str) -> Result<VaultStatus, AppError> {
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| AppError::Store("vault lock poisoned".into()))?;
         if !self.path.exists() {
             return Err(AppError::VaultMissing);
         }
         let raw = fs::read(&self.path)?;
         let probe: serde_json::Value = serde_json::from_slice(&raw)?;
-        let version = probe
+        let raw_version = probe
             .get("version")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| AppError::Store("vault version is missing".into()))?
-            as u32;
+            .ok_or_else(|| AppError::Store("vault version is missing".into()))?;
+        let version = u32::try_from(raw_version)
+            .map_err(|_| AppError::Store("vault version is invalid".into()))?;
 
         let session = match version {
             VAULT_VERSION_V1 => {
@@ -253,10 +289,11 @@ impl Vault {
                 let salt = decode_b64(&file.salt_b64, "vault salt is damaged")?;
                 let nonce = decode_b64(&file.nonce_b64, "vault nonce is damaged")?;
                 let ciphertext = decode_b64(&file.ciphertext_b64, "vault ciphertext is damaged")?;
-                let params = KdfParams::from(&file.kdf);
+                let params = validate_kdf_record(&file.kdf)?;
                 let legacy_key = crypto::derive_key(password, &salt, &params)?;
                 let plaintext = Zeroizing::new(crypto::open(&legacy_key, &nonce, &ciphertext)?);
-                let store: Store = serde_json::from_slice(&plaintext)?;
+                let store: Store = serde_json::from_slice(&plaintext)
+                    .map_err(|_| AppError::Store("stored vault data is corrupted".into()))?;
 
                 // Transparently upgrade v1 vaults to v2 envelope encryption.
                 let dek = crypto::generate_dek();
@@ -288,8 +325,9 @@ impl Vault {
                     &ciphertext,
                     crypto::AAD_V2_PAYLOAD,
                 )?);
-                let store: Store = serde_json::from_slice(&plaintext)?;
-                let kdf = KdfParams::from(&file.password_slot.kdf);
+                let store: Store = serde_json::from_slice(&plaintext)
+                    .map_err(|_| AppError::Store("stored vault data is corrupted".into()))?;
+                let kdf = validate_kdf_record(&file.password_slot.kdf)?;
                 Session {
                     dek,
                     password_slot: file.password_slot,
@@ -305,19 +343,11 @@ impl Vault {
             }
         };
 
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| AppError::Store("vault lock poisoned".into()))?;
         *guard = Some(session);
-        drop(guard);
-        Ok(self.status())
+        Ok(self.status_from_session(guard.as_ref()))
     }
 
     pub fn recover(&self, recovery_key: &str, new_password: &str) -> Result<VaultStatus, AppError> {
-        if !self.path.exists() {
-            return Err(AppError::VaultMissing);
-        }
         if new_password.chars().count() < 8 {
             return Err(AppError::Store(
                 "the master password needs at least 8 characters".into(),
@@ -325,9 +355,21 @@ impl Vault {
         }
 
         let canonical = crypto::normalize_recovery_key(recovery_key)?;
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| AppError::Store("vault lock poisoned".into()))?;
+        if !self.path.exists() {
+            return Err(AppError::VaultMissing);
+        }
+
         let raw = fs::read(&self.path)?;
         let probe: serde_json::Value = serde_json::from_slice(&raw)?;
-        let version = probe.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let raw_version = probe
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .ok_or(AppError::BadRecoveryKey)?;
+        let version = u32::try_from(raw_version).map_err(|_| AppError::BadRecoveryKey)?;
         if version != VAULT_VERSION_V2 {
             return Err(AppError::BadRecoveryKey);
         }
@@ -346,8 +388,9 @@ impl Vault {
             crypto::open_with_aad(&dek, &nonce, &ciphertext, crypto::AAD_V2_PAYLOAD)
                 .map_err(|_| AppError::BadRecoveryKey)?,
         );
-        let store: Store = serde_json::from_slice(&plaintext)?;
-        let kdf = KdfParams::from(&file.password_slot.kdf);
+        let store: Store = serde_json::from_slice(&plaintext)
+            .map_err(|_| AppError::Store("stored vault data is corrupted".into()))?;
+        let kdf = validate_kdf_record(&file.password_slot.kdf)?;
         let new_password_slot =
             wrap_dek_slot(new_password, &dek, kdf, crypto::AAD_V2_SLOT_PASSWORD)?;
 
@@ -359,13 +402,8 @@ impl Vault {
             store,
         };
         self.persist(&session)?;
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| AppError::Store("vault lock poisoned".into()))?;
         *guard = Some(session);
-        drop(guard);
-        Ok(self.status())
+        Ok(self.status_from_session(guard.as_ref()))
     }
 
     pub fn change_password(
@@ -398,10 +436,14 @@ impl Vault {
             session.kdf,
             crypto::AAD_V2_SLOT_PASSWORD,
         )?;
+        self.persist_parts(
+            &session.dek,
+            &next_slot,
+            &session.recovery_slot,
+            &session.store,
+        )?;
         session.password_slot = next_slot;
-        self.persist(session)?;
-        drop(guard);
-        Ok(self.status())
+        Ok(self.status_from_session(guard.as_ref()))
     }
 
     pub fn regenerate_recovery_key(&self, current_password: &str) -> Result<String, AppError> {
@@ -420,14 +462,19 @@ impl Vault {
 
         let formatted_recovery = crypto::generate_recovery_key();
         let canonical = crypto::normalize_recovery_key(&formatted_recovery)?;
-        let next_slot = wrap_dek_slot(
+        let next_slot = Some(wrap_dek_slot(
             &canonical,
             &session.dek,
             session.kdf,
             crypto::AAD_V2_SLOT_RECOVERY,
+        )?);
+        self.persist_parts(
+            &session.dek,
+            &session.password_slot,
+            &next_slot,
+            &session.store,
         )?;
-        session.recovery_slot = Some(next_slot);
-        self.persist(session)?;
+        session.recovery_slot = next_slot;
         Ok(formatted_recovery.to_string())
     }
 
@@ -439,8 +486,7 @@ impl Vault {
         if let Some(mut session) = guard.take() {
             session.store.wipe();
         }
-        drop(guard);
-        Ok(self.status())
+        Ok(self.status_from_session(guard.as_ref()))
     }
 
     pub fn with_store<T>(
@@ -464,25 +510,79 @@ impl Vault {
             .lock()
             .map_err(|_| AppError::Store("vault lock poisoned".into()))?;
         let session = guard.as_mut().ok_or(AppError::Locked)?;
-        let out = f(&mut session.store)?;
-        self.persist(session)?;
+        let mut next_store = session.store.clone();
+        let out = match f(&mut next_store) {
+            Ok(out) => out,
+            Err(e) => {
+                next_store.wipe();
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.persist_parts(
+            &session.dek,
+            &session.password_slot,
+            &session.recovery_slot,
+            &next_store,
+        ) {
+            next_store.wipe();
+            return Err(e);
+        }
+        let mut prev_store = std::mem::replace(&mut session.store, next_store);
+        prev_store.wipe();
         Ok(out)
     }
 
     fn persist(&self, session: &Session) -> Result<(), AppError> {
-        let plaintext = Zeroizing::new(serde_json::to_vec(&session.store)?);
-        let (nonce, ciphertext) =
-            crypto::seal_with_aad(&session.dek, &plaintext, crypto::AAD_V2_PAYLOAD)?;
+        self.persist_parts(
+            &session.dek,
+            &session.password_slot,
+            &session.recovery_slot,
+            &session.store,
+        )
+    }
+
+    fn persist_parts(
+        &self,
+        dek: &[u8; crypto::KEY_LEN],
+        password_slot: &KeySlot,
+        recovery_slot: &Option<KeySlot>,
+        store: &Store,
+    ) -> Result<(), AppError> {
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(store)
+                .map_err(|_| AppError::Store("failed to serialize vault data".into()))?,
+        );
+        let (nonce, ciphertext) = crypto::seal_with_aad(dek, &plaintext, crypto::AAD_V2_PAYLOAD)?;
         let file = VaultFileV2 {
             version: VAULT_VERSION_V2,
-            password_slot: session.password_slot.clone(),
-            recovery_slot: session.recovery_slot.clone(),
+            password_slot: password_slot.clone(),
+            recovery_slot: recovery_slot.clone(),
             nonce_b64: STANDARD.encode(nonce),
             ciphertext_b64: STANDARD.encode(ciphertext),
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
-        write_private_atomic(&self.path, &bytes)
+        crate::private_fs::write_private_atomic(&self.path, &bytes)
     }
+}
+
+fn validate_kdf_params(params: KdfParams) -> Result<KdfParams, AppError> {
+    if !(MIN_KDF_M_COST_KIB..=MAX_KDF_M_COST_KIB).contains(&params.m_cost_kib)
+        || !(MIN_KDF_T_COST..=MAX_KDF_T_COST).contains(&params.t_cost)
+        || !(MIN_KDF_P_COST..=MAX_KDF_P_COST).contains(&params.p_cost)
+        || params.m_cost_kib < 8 * params.p_cost
+    {
+        return Err(AppError::Store(
+            "vault KDF parameters are out of range".into(),
+        ));
+    }
+    Ok(params)
+}
+
+fn validate_kdf_record(record: &KdfRecord) -> Result<KdfParams, AppError> {
+    if record.algo != "argon2id" {
+        return Err(AppError::Store("unsupported vault KDF algorithm".into()));
+    }
+    validate_kdf_params(KdfParams::from(record))
 }
 
 fn read_has_recovery_header(path: &Path) -> bool {
@@ -528,7 +628,7 @@ fn unwrap_dek_slot(
     let salt = decode_b64(&slot.salt_b64, "vault salt is damaged")?;
     let nonce = decode_b64(&slot.nonce_b64, "vault nonce is damaged")?;
     let wrapped = decode_b64(&slot.wrapped_dek_b64, "vault key slot is damaged")?;
-    let params = KdfParams::from(&slot.kdf);
+    let params = validate_kdf_record(&slot.kdf)?;
     let kek = crypto::derive_key(secret, &salt, &params)?;
     let raw_dek = Zeroizing::new(
         crypto::open_with_aad(&kek, &nonce, &wrapped, aad).map_err(|_| bad_secret_err)?,
@@ -539,30 +639,6 @@ fn unwrap_dek_slot(
     let mut dek = Zeroizing::new([0u8; crypto::KEY_LEN]);
     dek.copy_from_slice(&raw_dek);
     Ok(dek)
-}
-
-fn ensure_private_dir(dir: &Path) -> Result<(), AppError> {
-    crate::private_fs::ensure_private_dir(dir)?;
-    Ok(())
-}
-
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
-    if let Some(dir) = path.parent() {
-        ensure_private_dir(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        use std::io::Write;
-        let mut file = fs::File::create(&tmp)?;
-        crate::private_fs::set_mode(&file, 0o600)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    // Windows has no modes: the DACL is the protection, and it travels with
-    // the file through the rename.
-    crate::private_fs::restrict_path(&tmp)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -796,7 +872,11 @@ mod tests {
             nonce_b64: STANDARD.encode(&nonce),
             ciphertext_b64: STANDARD.encode(&ciphertext),
         };
-        write_private_atomic(vault.path(), &serde_json::to_vec_pretty(&v1_file).unwrap()).unwrap();
+        crate::private_fs::write_private_atomic(
+            vault.path(),
+            &serde_json::to_vec_pretty(&v1_file).unwrap(),
+        )
+        .unwrap();
 
         assert!(!vault.status().has_recovery_key);
         let status = vault.unlock("legacy-pw").unwrap();
@@ -836,5 +916,220 @@ mod tests {
         vault.unlock("updated-pass").unwrap();
         vault.lock().unwrap();
         vault.recover(&new_rec, "recovered-pass").unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_kdf_algorithm() {
+        let (_dir, vault) = temp_vault();
+        vault.create_with_params("super-secret", fast()).unwrap();
+        vault.lock().unwrap();
+
+        let mut disk: VaultFileV2 =
+            serde_json::from_slice(&fs::read(vault.path()).unwrap()).unwrap();
+        disk.password_slot.kdf.algo = "pbkdf2".into();
+        crate::private_fs::write_private_atomic(
+            vault.path(),
+            &serde_json::to_vec_pretty(&disk).unwrap(),
+        )
+        .unwrap();
+
+        let err = vault.unlock("super-secret").unwrap_err();
+        assert!(matches!(err, AppError::Store(_)));
+    }
+
+    #[test]
+    fn rejects_extreme_kdf_params() {
+        let (_dir, vault) = temp_vault();
+        let bad_cases = [
+            KdfParams {
+                m_cost_kib: 4,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 524_289,
+                t_cost: 1,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 8 * 1024,
+                t_cost: 0,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 8 * 1024,
+                t_cost: 21,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 8 * 1024,
+                t_cost: 1,
+                p_cost: 0,
+            },
+            KdfParams {
+                m_cost_kib: 8 * 1024,
+                t_cost: 1,
+                p_cost: 17,
+            },
+        ];
+        for bad in bad_cases {
+            assert!(matches!(
+                vault.create_with_params("super-secret", bad),
+                Err(AppError::Store(_))
+            ));
+        }
+
+        let (_dir2, vault2) = temp_vault();
+        vault2.create_with_params("super-secret", fast()).unwrap();
+        vault2.lock().unwrap();
+        let mut disk: VaultFileV2 =
+            serde_json::from_slice(&fs::read(vault2.path()).unwrap()).unwrap();
+        disk.password_slot.kdf.m_cost_kib = 1_000_000;
+        crate::private_fs::write_private_atomic(
+            vault2.path(),
+            &serde_json::to_vec_pretty(&disk).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            vault2.unlock("super-secret"),
+            Err(AppError::Store(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_non_u32_vault_version_without_truncation() {
+        let (_dir, vault) = temp_vault();
+        vault.create_with_params("super-secret", fast()).unwrap();
+        vault.lock().unwrap();
+
+        let mut disk: serde_json::Value =
+            serde_json::from_slice(&fs::read(vault.path()).unwrap()).unwrap();
+        disk["version"] = serde_json::json!((1u64 << 32) | 2u64);
+        crate::private_fs::write_private_atomic(
+            vault.path(),
+            &serde_json::to_vec_pretty(&disk).unwrap(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            vault.unlock("super-secret"),
+            Err(AppError::Store(_))
+        ));
+    }
+
+    #[test]
+    fn corrupted_store_json_does_not_leak_plaintext() {
+        let (_dir, vault) = temp_vault();
+        let params = fast();
+        let dek = crypto::generate_dek();
+        let slot =
+            wrap_dek_slot("super-secret", &dek, params, crypto::AAD_V2_SLOT_PASSWORD).unwrap();
+        let (nonce, ciphertext) = crypto::seal_with_aad(
+            &dek,
+            br#"{"profiles":"LEAKED-PLAINTEXT-MARKER"}"#,
+            crypto::AAD_V2_PAYLOAD,
+        )
+        .unwrap();
+        let file = VaultFileV2 {
+            version: VAULT_VERSION_V2,
+            password_slot: slot,
+            recovery_slot: None,
+            nonce_b64: STANDARD.encode(nonce),
+            ciphertext_b64: STANDARD.encode(ciphertext),
+        };
+        crate::private_fs::write_private_atomic(
+            vault.path(),
+            &serde_json::to_vec_pretty(&file).unwrap(),
+        )
+        .unwrap();
+
+        let err = vault.unlock("super-secret").unwrap_err();
+        assert!(matches!(err, AppError::Store(_)));
+        let msg = err.to_string();
+        assert!(!msg.contains("LEAKED-PLAINTEXT-MARKER"));
+        assert!(msg.contains("stored vault data is corrupted"));
+    }
+
+    #[test]
+    fn persist_failure_leaves_in_memory_store_and_slots_unchanged() {
+        let (_dir, vault) = temp_vault();
+        let created = vault.create_with_params("initial-pass", fast()).unwrap();
+        vault
+            .with_store_mut(|store| {
+                store.profiles.push(sample_profile("kept"));
+                Ok(())
+            })
+            .unwrap();
+
+        let original_bytes = fs::read(vault.path()).unwrap();
+
+        // Replace vault.json with a directory so atomic rename in persist() fails.
+        fs::remove_file(vault.path()).unwrap();
+        fs::create_dir(vault.path()).unwrap();
+
+        let mut_err = vault
+            .with_store_mut(|store| {
+                store.profiles.push(sample_profile("discarded"));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(mut_err, AppError::Io(_)));
+
+        vault
+            .with_store(|store| {
+                assert_eq!(store.profiles.len(), 1);
+                assert_eq!(store.profiles[0].label, "kept");
+                Ok(())
+            })
+            .unwrap();
+
+        let pw_err = vault
+            .change_password("initial-pass", "new-password-1")
+            .unwrap_err();
+        assert!(matches!(pw_err, AppError::Io(_)));
+
+        let rec_err = vault.regenerate_recovery_key("initial-pass").unwrap_err();
+        assert!(matches!(rec_err, AppError::Io(_)));
+
+        // Restore the original file and verify old password + recovery key still work.
+        fs::remove_dir(vault.path()).unwrap();
+        crate::private_fs::write_private_atomic(vault.path(), &original_bytes).unwrap();
+
+        vault
+            .change_password("initial-pass", "new-password-2")
+            .unwrap();
+        vault.lock().unwrap();
+        vault
+            .recover(&created.recovery_key, "recovered-pass")
+            .unwrap();
+    }
+
+    #[test]
+    fn store_debug_redacts_secrets() {
+        let mut store = Store::default();
+        store.profiles.push(sample_profile("prod"));
+        store.keys.push(KeyRecord {
+            id: "k1".into(),
+            label: "k".into(),
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:x".into(),
+            source: "openssh".into(),
+            openssh_pem: "SECRET-PEM-DATA".into(),
+            created_at: 0,
+        });
+        store
+            .passwords
+            .insert("p1".into(), "SECRET-PASS-DATA".into());
+        store.secrets.push(SecretRecord {
+            id: "s1".into(),
+            label: "sudo".into(),
+            value: "SECRET-VALUE-DATA".into(),
+            created_at: 0,
+        });
+        let dbg = format!("{store:?}");
+        assert!(!dbg.contains("SECRET-PEM-DATA"));
+        assert!(!dbg.contains("SECRET-PASS-DATA"));
+        assert!(!dbg.contains("SECRET-VALUE-DATA"));
+        assert!(dbg.contains("<redacted:"));
     }
 }

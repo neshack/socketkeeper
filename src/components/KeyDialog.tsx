@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { errorText } from "../lib/api";
 import { Icon } from "./Icon";
 
 interface KeyDialogProps {
@@ -19,6 +20,7 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
   const [path, setPath] = useState("");
   const [label, setLabel] = useState("");
   const [passphrase, setPassphrase] = useState("");
+  const [pickError, setPickError] = useState<string | null>(null);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -31,14 +33,19 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
   const canImport = path.length > 0 && label.trim().length > 0 && !busy;
 
   async function pick() {
-    const picked = await open({
-      multiple: false,
-      directory: false,
-      title: "Elegir una llave privada",
-    });
-    if (typeof picked === "string") {
-      setPath(picked);
-      if (!label) setLabel(baseName(picked));
+    setPickError(null);
+    try {
+      const picked = await open({
+        multiple: false,
+        directory: false,
+        title: "Elegir una llave privada",
+      });
+      if (typeof picked === "string") {
+        setPath(picked);
+        if (!label) setLabel(baseName(picked));
+      }
+    } catch (err) {
+      setPickError(errorText(err));
     }
   }
 
@@ -48,8 +55,16 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
     onImport(path, label.trim(), passphrase.length ? passphrase : null);
   }
 
+  const displayError = error ?? pickError;
+
   return (
-    <div className="overlay" role="presentation" onMouseDown={onCancel}>
+    <div
+      className="overlay"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (!busy && event.target === event.currentTarget) onCancel();
+      }}
+    >
       <div
         className="dialog"
         role="dialog"
@@ -64,9 +79,9 @@ export function KeyDialog({ busy, error, onCancel, onImport }: KeyDialogProps) {
           archivo privado durante el handshake.
         </p>
 
-        {error && (
+        {displayError && (
           <div className="alert" role="alert">
-            <span>{error}</span>
+            <span>{displayError}</span>
           </div>
         )}
 

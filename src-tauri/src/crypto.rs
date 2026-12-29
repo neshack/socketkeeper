@@ -154,11 +154,12 @@ pub fn generate_recovery_key() -> Zeroizing<String> {
 /// Normalizes user-entered recovery keys (case-insensitive, optional hyphens/spaces/SK prefix)
 /// into the canonical 32-character symbol string.
 pub fn normalize_recovery_key(raw: &str) -> Result<Zeroizing<String>, AppError> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
+    let mut cleaned = Zeroizing::new(String::with_capacity(raw.len()));
+    for c in raw.chars() {
+        if !c.is_whitespace() && c != '-' {
+            cleaned.push(c.to_ascii_uppercase());
+        }
+    }
     let body = if cleaned.len() == 34 && cleaned.starts_with("SK") {
         &cleaned[2..]
     } else {

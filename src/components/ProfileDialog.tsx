@@ -77,7 +77,13 @@ export function ProfileDialog({
   }
 
   return (
-    <div className="overlay" role="presentation" onMouseDown={onCancel}>
+    <div
+      className="overlay"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (!busy && event.target === event.currentTarget) onCancel();
+      }}
+    >
       <div
         className="dialog"
         role="dialog"
@@ -230,7 +236,10 @@ export function ProfileDialog({
                       <button
                         type="button"
                         className="link"
-                        onClick={() => setClearPassword(false)}
+                        onClick={() => {
+                          setClearPassword(false);
+                          setPassword("");
+                        }}
                       >
                         Conservarla
                       </button>
@@ -241,7 +250,10 @@ export function ProfileDialog({
                       <button
                         type="button"
                         className="link"
-                        onClick={() => setClearPassword(true)}
+                        onClick={() => {
+                          setClearPassword(true);
+                          setPassword("");
+                        }}
                       >
                         Quitarla
                       </button>

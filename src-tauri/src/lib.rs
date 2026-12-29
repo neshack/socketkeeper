@@ -18,18 +18,23 @@ use std::sync::Arc;
 
 use tauri::Manager;
 
-use bridge::{BridgeManager, SecretRequests};
+use bridge::BridgeManager;
+#[cfg(windows)]
+use bridge::SecretRequests;
 use commands::AppState;
+#[cfg(windows)]
 use model::SecretRequestPayload;
 use vault::Vault;
 
 /// Delivers a secret-approval request to the webview. The shell session that
 /// raises it runs on the bridge runtime thread; `AppHandle` is the
 /// thread-safe door back into Tauri, and the payload never carries a secret.
+#[cfg(windows)]
 struct TauriSecretRequests {
     app: tauri::AppHandle,
 }
 
+#[cfg(windows)]
 impl SecretRequests for TauriSecretRequests {
     fn ask(&self, payload: &SecretRequestPayload) {
         use tauri::Emitter;
@@ -44,20 +49,20 @@ impl SecretRequests for TauriSecretRequests {
 }
 
 /// Resolves the app data directory. A non-empty (after trimming)
-/// `SOCKETKEEPER_DATA_DIR` value is used as-is — never joined with the
+/// `SOCKETKEEPER_DATA_DIR` value is used as-is (trimmed) — never joined with the
 /// platform bundle directory — so a portable copy can carry its vault and
 /// bridge registry with it. Unset, empty, or whitespace-only values keep
 /// the platform `app_data_dir()` fallback unchanged.
 fn data_dir_from_env(value: Option<&str>, fallback: &Path) -> PathBuf {
-    match value {
-        Some(value) if !value.trim().is_empty() => PathBuf::from(value),
+    match value.map(str::trim) {
+        Some(trimmed) if !trimmed.is_empty() => PathBuf::from(trimmed),
         _ => fallback.to_path_buf(),
     }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
@@ -71,29 +76,40 @@ pub fn run() {
             let fallback_data_dir = app.path().app_data_dir()?;
             let env_data_dir = std::env::var("SOCKETKEEPER_DATA_DIR").ok();
             let data_dir = data_dir_from_env(env_data_dir.as_deref(), &fallback_data_dir);
-            std::fs::create_dir_all(&data_dir)?;
+            crate::private_fs::ensure_private_dir(&data_dir)?;
             let bridges_dir = data_dir.join("bridges");
-            let requests: Option<Arc<dyn SecretRequests>> = Some(Arc::new(TauriSecretRequests {
-                app: app.handle().clone(),
-            }));
+            #[cfg(windows)]
+            let bridges = {
+                let requests: Option<Arc<dyn SecretRequests>> =
+                    Some(Arc::new(TauriSecretRequests {
+                        app: app.handle().clone(),
+                    }));
+                Arc::new(BridgeManager::new(
+                    bridges_dir,
+                    data_dir.join("bridges.json"),
+                    requests,
+                ))
+            };
+            #[cfg(not(windows))]
             let bridges = Arc::new(BridgeManager::new(
                 bridges_dir,
                 data_dir.join("bridges.json"),
-                requests,
             ));
-            let _ = bridges.purge_stale();
+            if let Err(err) = bridges.purge_stale() {
+                log::warn!("could not purge stale bridge state: {err}");
+            }
 
             app.manage(AppState {
                 vault: Arc::new(Vault::new(data_dir)),
                 bridges,
             });
 
-            // The window is created hidden. Windows gets no native frame: the
-            // design is a custom titlebar, mirroring the hidden title on macOS.
-            // The shared config cannot express this per platform, so the
-            // decoration is switched here before the window is shown.
+            // The window is created hidden. Windows and Linux get no native
+            // frame: the design is a custom titlebar, mirroring the hidden
+            // title on macOS. The shared config cannot express this per
+            // platform, so the decoration is switched here before showing.
             if let Some(window) = app.get_webview_window("main") {
-                #[cfg(windows)]
+                #[cfg(not(target_os = "macos"))]
                 let _ = window.set_decorations(false);
                 let _ = window.show();
             }
@@ -135,8 +151,19 @@ pub fn run() {
             commands::list_command_log,
             commands::clear_command_log,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Socketkeeper");
+        .build(tauri::generate_context!())
+        .expect("error while building Socketkeeper");
+
+    app.run(|app_handle, event| {
+        if matches!(
+            event,
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+        ) {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.bridges.close_all();
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -164,5 +191,12 @@ mod tests {
     fn data_dir_from_env_falls_back_when_empty_or_whitespace() {
         assert_eq!(data_dir_from_env(Some(""), &fallback()), fallback());
         assert_eq!(data_dir_from_env(Some("   \t  "), &fallback()), fallback());
+    }
+
+    #[test]
+    fn data_dir_from_env_trims_surrounding_whitespace() {
+        let value = Path::new("portable").join("socketkeeper-data");
+        let padded = format!("  {} \n", value.to_str().unwrap());
+        assert_eq!(data_dir_from_env(Some(&padded), &fallback()), value);
     }
 }

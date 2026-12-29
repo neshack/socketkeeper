@@ -4,7 +4,7 @@
 
 ## Platform
 
-web
+desktop (macOS, Windows x64, Linux x86_64)
 
 ## Stack
 
@@ -20,7 +20,7 @@ Socketkeeper turns one authenticated SSH session into a narrow, explicitly named
 
 ## Positioning
 
-The credential never leaves the human's side. The app holds the vault, establishes the OpenSSH ControlMaster, and exports only a socket path. Revocation is destroying the socket, not rotating a secret. Neighbouring approaches either hand a secret to the agent (shared key files, dotenv) or route every command through a proxy that must be trusted for every action.
+The credential never leaves the human's side. The app holds the vault, establishes an OpenSSH ControlMaster on Unix (or an app-held russh session behind a named pipe on Windows), and exports only a socket path or pipe endpoint. Revocation is destroying the socket, not rotating a secret. Neighbouring approaches either hand a secret to the agent (shared key files, dotenv) or route every command through a proxy that must be trusted for every action.
 
 ## Operating Context
 
@@ -30,24 +30,25 @@ macOS and Windows desktop, long working sessions, the operator alternating betwe
 
 Confirmed:
 
-- Import `.ppk` (PuTTY v2 and v3), OpenSSH, and PEM keys; convert to OpenSSH without external binaries.
-- Encrypted local vault for profiles, keys, and passphrases; unlock with a master password.
+- Import `.ppk` (PuTTY v2 and v3, encrypted or not) and OpenSSH keys; convert to OpenSSH without external binaries. Classic PEM/PKCS#1 is refused with an explicit message.
+- Encrypted local vault for profiles, keys, passwords, and named reusable secrets; unlock with a master password or offline recovery key.
 - Profiles carry host, port, user, auth method, and key reference.
-- Bridges are OpenSSH ControlMaster sockets with explicit lifecycle: open, inspect, close.
-- Local port forwards for exploring a web application through an already-authenticated session.
+- Bridges have explicit lifecycle: open, inspect, close. Unix uses OpenSSH ControlMaster sockets; Windows uses an app-held russh session behind a named pipe with human-approved secret injection.
 - The agent receives a copyable, self-contained command and never receives a secret.
+- A secret-free command activity log shows executions and approval decisions.
 - A stdio MCP server lets an agent list and use the bridges already open, without ever reading the vault or opening a bridge of its own.
+- A portable guest relay exposes bridges opened inside a VM through a shared folder.
+
+Deferred, not designed: local port forwarding for exploring a web app through an existing session.
 
 Constraints:
 
-- macOS and Windows x64 are supported. On Windows the bridge transport requires the MSYS OpenSSH from Git for Windows, because native Win32 OpenSSH has no ControlMaster; Linux is designed for but unverified.
-- Transport depends on the system `ssh` (OpenSSH). ControlMaster is an OpenSSH feature; the app does not reimplement SSH.
-- The app does not proxy or inspect agent commands. It grants transport and says so plainly.
+- macOS, Windows x64, and Linux x86_64 are supported (AppImage on Linux). On Unix the bridge transport depends on the system `ssh` (OpenSSH ControlMaster); on Windows the app holds a russh session in-process and exposes it through a named pipe served by `socketkeeper-ssh`. The app does not reimplement SSH on Unix.
+- The app does not proxy or restrict agent commands. It grants transport, records a secret-free command activity log, and gates typed secrets behind human approval in the app.
 
 Open decisions:
 
-- Whether audit logging can ever exceed bridge lifecycle, given commands are not proxied.
-- Whether Linux ships with a verified package.
+- Whether log retention should be bounded beyond the current 200-entry in-memory view of `command-log.jsonl`.
 
 ## Brand Commitments
 

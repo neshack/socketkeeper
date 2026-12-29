@@ -19,6 +19,7 @@ pub const KIND_EXIT: u8 = b'x';
 pub const KIND_ERROR: u8 = b'r';
 pub const KIND_PONG: u8 = b'p';
 pub const KIND_WINDOW: u8 = b'w';
+pub const KIND_STDIN_EOF: u8 = b'd';
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -174,8 +175,13 @@ pub fn write_frame<W: Write>(writer: &mut W, kind: u8, payload: &[u8]) -> io::Re
 
 pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
     let mut first = [0u8; 1];
-    if reader.read(&mut first)? == 0 {
-        return Ok(None);
+    loop {
+        match reader.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
     let mut header = [0u8; 4];
     header[0] = first[0];
@@ -224,8 +230,13 @@ where
     use tokio::io::AsyncReadExt;
 
     let mut first = [0u8; 1];
-    if reader.read(&mut first).await? == 0 {
-        return Ok(None);
+    loop {
+        match reader.read(&mut first).await {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
     let mut header = [0u8; 4];
     header[0] = first[0];
@@ -358,6 +369,43 @@ mod tests {
     fn error_payload_round_trips() {
         let payload = error_payload("something failed");
         assert_eq!(parse_error(&payload).unwrap().message, "something failed");
+    }
+
+    #[test]
+    fn stdin_eof_frame_round_trips() {
+        let mut buffer = Vec::new();
+        write_frame(&mut buffer, KIND_STDIN_EOF, b"").unwrap();
+        let mut cursor = Cursor::new(buffer);
+        let frame = read_frame(&mut cursor).unwrap().expect("stdin eof frame");
+        assert_eq!(frame.kind, KIND_STDIN_EOF);
+        assert!(frame.payload.is_empty());
+        assert!(read_frame(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_frame_retries_interrupted() {
+        struct InterruptOnceReader<R> {
+            inner: R,
+            interrupted: bool,
+        }
+        impl<R: Read> Read for InterruptOnceReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let mut buffer = Vec::new();
+        write_frame(&mut buffer, KIND_STDIN_EOF, b"").unwrap();
+        let mut reader = InterruptOnceReader {
+            inner: Cursor::new(buffer),
+            interrupted: false,
+        };
+        let frame = read_frame(&mut reader).unwrap().expect("frame after eintr");
+        assert_eq!(frame.kind, KIND_STDIN_EOF);
     }
 
     #[cfg(windows)]

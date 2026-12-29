@@ -2,7 +2,7 @@
 
 **Español:** [README.es.md](README.es.md)
 
-A desktop app for macOS and Windows that turns an authenticated SSH session into a named,
+A desktop app for macOS, Windows and Linux that turns an authenticated SSH session into a named,
 revocable socket an agent can use — without the agent ever holding a password, a private key, or a
 passphrase.
 
@@ -12,14 +12,25 @@ Most ways of giving an agent access to a server hand over a secret: a key file i
 password in `.env`, a proxy that must be trusted for every command. Socketkeeper gives the agent a
 door instead.
 
-You connect once. The app opens an OpenSSH ControlMaster, keeps the socket, and hands you one line:
+You connect once. On macOS and Linux the app opens an OpenSSH ControlMaster and hands you one line:
 
 ```
-ssh -S "/Users/you/Library/Application Support/com.socketkeeper.app/bridges/<id>/control.sock" -p 2222 deploy@host
+ssh -S "/tmp/socketkeeper/<16-char-id>.sock" -p 2222 "deploy@host"
 ```
 
-That line carries no secret. Closing the bridge exits the master, deletes the socket, and that
-line stops working for anyone who kept a copy.
+On Windows the bridge is an app-held russh session behind a named pipe, reached through the bundled
+`socketkeeper-ssh` client:
+
+```
+& 'C:\path\to\socketkeeper-ssh.exe' --endpoint '\\.\pipe\socketkeeper-<id>'
+```
+
+Neither line carries a secret. Closing the bridge stops the master (or russh session), deletes the
+socket (or closes the named pipe), and that line stops working for anyone who kept a copy.
+
+Named, reusable secrets can be stored in the vault and injected into the SSH channel only after a
+human approves the request in the secret-approval dialog; their values never reach the agent, the
+UI, argv, logs or the registry.
 
 ## Keys
 
@@ -32,11 +43,15 @@ than half-parsed.
 
 ## The vault
 
-Profiles, keys and passwords live in one file:
+Profiles, keys, passwords and reusable secrets live in one encrypted file:
 
-```
-~/Library/Application Support/com.socketkeeper.app/vault.json
-```
+| Platform | Vault location |
+| --- | --- |
+| macOS | `~/Library/Application Support/com.socketkeeper.app/vault.json` |
+| Windows | `%APPDATA%\com.socketkeeper.app\vault.json` |
+| Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/com.socketkeeper.app/vault.json` |
+
+`SOCKETKEEPER_DATA_DIR` overrides the platform directory for portable setups.
 
 - Master key: Argon2id, 64 MiB, t=3, p=1, 16-byte salt.
 - Envelope encryption (v2): the contents are sealed once with a random 32-byte data key using
@@ -55,13 +70,14 @@ there is no server, no account, and no escrow.
 
 ## What it does not do
 
-- It does not proxy, inspect, or log the agent's commands. The app grants transport; what happens
-  over the socket is between the agent and the server.
+- It does not proxy or restrict the agent's commands. The app grants transport; on Windows the
+  russh session must see the command stream to relay it and gate typed secrets, and both
+  transports append a secret-free activity log (`command-log.jsonl`, shown in the Activity panel)
+  with the command, exit code and duration. Secret values and prompt text are never recorded.
 - It does not hide the mechanism. The socket path is the credential, and the interface says so.
-- It does not claim Linux support yet. macOS and Windows x64 are built and verified; on Windows
-  the bridge transport needs the MSYS OpenSSH that ships with Git for Windows, because the native
-  Win32 OpenSSH cannot multiplex a ControlMaster. The app, the vault and the MCP server run
-  natively on Windows.
+- macOS, Windows x64 and Linux x86_64 are built and verified. On Unix, bridges use the system
+  OpenSSH ControlMaster; on Windows, bridges use the app-held russh transport over a named pipe,
+  so Git for Windows' MSYS ssh is no longer required for bridging.
 
 ## Agents: the MCP server
 
@@ -88,10 +104,10 @@ cargo build --release --manifest-path mcp/Cargo.toml
 }
 ```
 
-Two environment variables exist for testing and unusual layouts: `SOCKETKEEPER_REGISTRY` points at
-a different registry file, and `SOCKETKEEPER_SSH` at a different `ssh` binary.
-
-`SOCKETKEEPER_DATA_DIR` points both the app and this server at a portable data directory:
+Environment variables: `SOCKETKEEPER_REGISTRY` points at a different registry file,
+`SOCKETKEEPER_SSH` at a different Unix `ssh` binary, `SOCKETKEEPER_CLIENT` overrides the
+Windows `socketkeeper-ssh` client, `SOCKETKEEPER_RELAY_DIR` enables the guest relay described
+below, and `SOCKETKEEPER_DATA_DIR` points both the app and this server at a portable data directory:
 the registry is read from `<dir>/bridges.json` instead of the platform app-data directory
 (`SOCKETKEEPER_REGISTRY` still wins when set). Unset, empty, or whitespace-only values keep
 the platform default.
@@ -165,13 +181,14 @@ npm install
 npm run tauri dev      # app with hot reload
 cargo test --manifest-path src-tauri/Cargo.toml
 npm run build          # typecheck + frontend bundle
-npm run tauri build    # .app bundle
+npm run tauri build                        # .app/.dmg, .msi/NSIS .exe, or .deb/AppImage
+npm run tauri build -- --bundles appimage   # Linux AppImage only
 ```
 
-Requires Rust 1.90+, Node 20+, and the system OpenSSH client. On Windows, bridges additionally
-require [Git for Windows](https://git-scm.com/download/win) (its `usr\bin\ssh.exe` is the only
-OpenSSH there that supports ControlMaster); set `SOCKETKEEPER_SSH` to point at a different one.
-`npm run tauri build` produces the `.msi` and NSIS `.exe` installers on Windows.
+Requires Rust 1.90+, Node 20+, and (on Unix) the system OpenSSH client with ControlMaster support.
+Linux builds need the WebKitGTK 4.1 development packages; AppImages need `libfuse2` at runtime or
+`--appimage-extract-and-run`. On Windows, `SOCKETKEEPER_SSH` only overrides the Unix mux path
+used by development tests; production Windows bridges use the bundled russh client.
 
 ## License
 

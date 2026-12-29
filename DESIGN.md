@@ -4,100 +4,92 @@
 
 ## World
 
-An instrument-grade lock chamber and high-voltage channel controller. Built in
-two calibrated surfaces — **Carta clara** (cool chart paper, ink hairlines) and
-**Sala de máquinas oscura** (industrial obsidian graphite, crisp metal hairlines)
-— with magenta/crimson reserved exclusively for the live energized channel.
-A bridge is not a passive tunnel; it is an armored chamber with mitre gates,
-measurable state, and an unmistakable energized conduit when open.
+**Socketkeeper Cyber-Ops** — an instrument-grade cryptographic lock chamber with
+stratified technical glassmorphism. Built primarily for **Cámara de Cristal
+Cyber-Ops** (deep obsidian canvas `#080e17` with subtle `28px` micro-grid and
+frosted translucent glass panels) alongside a calibrated **Cristal Técnico Claro**
+light surface, using strict semantic neon accents: Cryptographic Mint (`#6effc3`)
+for live open channels and authorized primary actions, Telemetry Cyan (`#7bd0ff`)
+for socket paths, MCP wiring, and activity telemetry, Sealed Amber (`#fbbb55`) for
+locked vault state and protected secrets, and Revocation Crimson (`#93000a` /
+`#ffb4ab`) strictly for immediate revocation and destructive actions.
 
 ## Direction contract
 
-**THESIS.** A bridge is an armored lock chamber. Closing it is an immediate
-physical cutoff; opening it energizes a directional conduit between operator
-(`TÚ`) and remote server (`SERVIDOR`).
+**THESIS.** A bridge is an armored cryptographic lock chamber. Closing it is an
+immediate physical cutoff; opening it energizes a directional conduit between
+operator (`TÚ · Bóveda local · Sin llaves expuestas`) and remote server
+(`SERVIDOR`).
 
-**OWN-WORLD.** Dual calibrated themes (`Sistema / Claro / Oscuro`) with WCAG AA
-contrast (≥ 4.5:1 across all body, muted, and placeholder copy); hairlines at
-two weights; magenta (`--channel`) reserved strictly for live channels; diagonal
-hazard hatching for lost/failed state. One grotesque (`Archivo Variable`) for
-language, one mono (`JetBrains Mono Variable`) for measurement.
+**OWN-WORLD.** Dual calibrated themes (`Oscuro` default / `Claro` / `Sistema`)
+with WCAG AA contrast (≥ 4.5:1 across all readable copy); frosted glass panels
+with `backdrop-filter: blur(14px)` and luminous 1px borders; semantic color
+coding paired with explicit Spanish state labels. One grotesque (`Archivo
+Variable`) for interface language, one mono (`JetBrains Mono Variable`,
+`tabular-nums`) for measurement, sockets, commands, and fingerprints.
 
-**STORY.** The operator unlocks the local vault (with offline recovery key
-support), sees which chambers are live, opens a bridge with kinetic gate
-retraction and live conduit flow, copies the agent command or inspects MCP
-wiring in one click, and can revoke one or all bridges immediately.
+**STORY.** The operator unlocks the sealed local vault (with offline recovery
+key support), sees live and closed chambers in the collapsible left rail, opens
+a bridge with animated gate opening and flowing packet telemetry, copies the
+agent command or socket path in one click, inspects secret-free live activity in
+the collapsible right dock, and revokes one or all bridges immediately.
 
-**FIRST VIEWPORT.** A collapsible profile rail (`304px` expanded / `64px`
-compact, `⌘B`) with quick search (`⌘K`) and collapsible `Perfiles` and
-`Llaves` sections; the selected profile rendered as a high-voltage plan-drawn
-lock chamber; live status, uptime, and socket path beneath it; and collapsible
-panels below (`Acceso para agentes`, `Detalles técnicos`, `Integración MCP`,
-`Zona de peligro`).
-
-**FORM.** Position 3 of seven grounded directions; `seed:393e95fc38d4134d`,
-extended for dual light/dark operation and kinetic energy telemetry.
+**FIRST VIEWPORT.** A `48px` translucent titlebar with shield-lock mark,
+sidebar toggle (`⌘B`), `Revocar todos (N)`, `Actividad` dock toggle, theme
+switcher, `Ajustes`, and `Bloquear` (`⌘L`); a 3-column spatial layout with a
+collapsible left rail (`264px` expanded / `64px` compact) holding `Perfiles`,
+`Llaves`, and `Secretos`, a centerpiece animated glass LockChamber and stacked
+collapsible accordions (`Acceso para agentes`, `Detalles técnicos`,
+`Integración MCP`, `Zona de peligro`), and a collapsible docked right `Actividad`
+panel (`280px` on desktop, slide-over drawer below `1060px`).
 
 **LANGUAGE.** 100% Spanish UI copy across every view, dialog, state, and
 translated backend error.
 
 ## Color
 
-### Light (`[data-theme="light"]`)
+### Dark — Cámara de Cristal Cyber-Ops (`[data-theme="dark"]`)
 | Token | Value | Role |
 | --- | --- | --- |
-| `--paper` | `#eff1ec` | Ground. Cool chart paper. |
-| `--paper-raised` | `#f8f9f5` | Title bar, dialogs, selection. |
-| `--paper-sunk` | `#e4e7de` | Code blocks, pressed controls. |
-| `--ink` | `#141817` | Primary text, primary button, gates. |
-| `--ink-2` | `#414b47` | Secondary text, gate machinery. |
-| `--ink-3` | `#5d6761` | Tertiary text, soundings. ≥4.7:1 on paper. |
-| `--rule` | `#d5dad2` | Hairline dividers. |
-| `--rule-strong` | `#a0aba2` | Input borders, section rules. |
-| `--channel` | `#c4125b` | Live energized channel. |
-| `--channel-strong` | `#9c0d48` | Magenta text on light paper. ≥5.3:1. |
-| `--channel-wash` | `#f7e2eb` | Selected text, energized chamber wash. |
-| `--danger` | `#96231a` | Failure text, kill switch hover. |
-| `--warn` | `#7d5409` | Degraded / stale state. |
+| `--paper` | `#080e17` | Ground. Deep obsidian with subtle 28px cyber-grid. |
+| `--paper-raised` | `#161c25` | Dialogs, elevated containers. |
+| `--glass-rail` | `rgba(22, 28, 37, 0.80)` | Translucent side rail & activity dock (`blur(14px)`). |
+| `--glass-card` | `rgba(26, 32, 41, 0.74)` | Translucent chamber & accordion cards (`blur(14px)`). |
+| `--paper-sunk` | `rgba(8, 14, 23, 0.90)` | Code wells, socket bar, inputs. |
+| `--ink` | `#dde2f0` | Primary text. |
+| `--ink-2` | `#bacbbf` | Secondary text, labels. |
+| `--ink-3` | `#8c9d93` | Tertiary text, timestamps, metadata (≥ 5.0:1). |
+| `--channel` | `#6effc3` | Cryptographic Mint: live channel, open gates, primary CTA. |
+| `--telemetry` | `#7bd0ff` | Telemetry Cyan: socket path, MCP, key & activity accents. |
+| `--warn` | `#fbbb55` | Sealed Amber: locked vault, protected secrets, warnings. |
+| `--danger` | `#ffb4ab` | Revocation Crimson text on `--danger-solid` (`#93000a`). |
 
-### Dark (`[data-theme="dark"]`)
+### Light — Cristal Técnico Claro (`[data-theme="light"]`)
 | Token | Value | Role |
 | --- | --- | --- |
-| `--paper` | `#101312` | Ground. Industrial obsidian graphite. |
-| `--paper-raised` | `#161a19` | Title bar, dialogs, selection. |
-| `--paper-sunk` | `#0b0d0c` | Code blocks, sunken wells. |
-| `--ink` | `#eef1ed` | Primary text, primary button, gates. |
-| `--ink-2` | `#b3bcb7` | Secondary text, gate machinery. |
-| `--ink-3` | `#8a958f` | Tertiary text, soundings. ≥5.0:1 on ground. |
-| `--rule` | `#252b29` | Hairline dividers. |
-| `--rule-strong` | `#39423e` | Input borders, section rules. |
-| `--channel` | `#f02e7a` | High-voltage live channel conduit. |
-| `--channel-strong` | `#ff699f` | Live channel text on dark surface. ≥6.0:1. |
-| `--channel-wash` | `rgba(240, 46, 122, 0.14)` | Energized chamber core wash. |
-| `--danger` | `#ff7a70` | Failure text and severance markers. |
-| `--warn` | `#f0b24b` | Degraded / stale state. |
-
-Magenta is strictly semantic: it never becomes a focus ring or decorative chrome.
+| `--paper` | `#eef2f5` | Ground. Cool technical glass paper. |
+| `--glass-card` | `rgba(255, 255, 255, 0.82)` | Translucent cards. |
+| `--ink` | `#101820` | Primary text. |
+| `--channel` | `#007a52` | Live channel & primary action (≥ 5.1:1). |
+| `--telemetry` | `#03608a` | Socket paths & telemetry accents (≥ 6.4:1). |
+| `--warn` | `#8a5600` | Sealed vault & warnings (≥ 5.6:1). |
+| `--danger` | `#9e1b18` | Revocation & errors (≥ 6.8:1). |
 
 ## Typography
 
-- **Language:** Archivo Variable, 400/500/600.
-- **Measurement:** JetBrains Mono Variable, 400/500 (`tabular-nums`). Used for
-  hosts, ports, socket paths, fingerprints, recovery keys, and commands.
+- **Language:** Archivo Variable, 400/500/600/700.
+- **Measurement:** JetBrains Mono Variable, 400/500/600 (`tabular-nums`). Used
+  for hosts, ports, socket paths, fingerprints, recovery keys, shortcuts, and
+  commands.
 
 ## Motion
 
-- **LockChamber ignition & flow:** Armored gates retract on open (`280ms
-  cubic-bezier(0.16, 1, 0.3, 1)`). In `opening`, an induction sweep pulses
-  across the chamber. In `open`, directional current dashes, harmonic arc
-  filaments, and energy packets travel continuously from `TÚ` to `SERVIDOR`.
-- **Collapsible sections & rail:** Smooth grid-row and width transitions
-  (`200ms cubic-bezier(0.16, 1, 0.3, 1)`).
+- **LockChamber packet & gate flow:** Scrolling dashed conduit (`1.15s` linear),
+  breathing chevron gates (`2.4s`), and staggered mint/cyan energy packets
+  (`2.1s` linear) traveling from `TÚ` to `SERVIDOR` only when `open`.
+- **Sealed vault emblem:** Slow orbital ring (`22s`), breathing core (`2.6s`),
+  and vertical scan line (`3.2s`) on `LockScreen`.
+- **Collapsible panels & 3-column grid:** Smooth `220ms cubic-bezier(0.2, 0, 0, 1)`
+  transitions on grid tracks and accordion rows.
 - **`prefers-reduced-motion`:** Collapses all animations and transitions while
   preserving clear static state geometry.
-
-## Refused
-
-Gradient text; glass/blur decoration; eyebrow kickers above headings; section
-numbers; emoji icons; centered hero metric templates; monospace as decoration
-instead of measurement.
