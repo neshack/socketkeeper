@@ -15,7 +15,7 @@ pub struct Profile {
     pub last_opened_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -67,7 +67,7 @@ impl ProfileView {
 
 /// A key as persisted inside the encrypted vault. `openssh_pem` is secret and
 /// must never cross the IPC boundary; commands return `KeySummary` instead.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyRecord {
     pub id: String,
@@ -77,6 +77,21 @@ pub struct KeyRecord {
     pub source: String,
     pub openssh_pem: String,
     pub created_at: i64,
+}
+
+impl std::fmt::Debug for KeyRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KeyRecord")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("algorithm", &self.algorithm)
+            .field("fingerprint", &self.fingerprint)
+            .field("source", &self.source)
+            .field("openssh_pem", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +184,7 @@ pub struct VaultCreated {
 /// `socketkeeper://secret-request` event. It carries no secret: the value
 /// the human chooses travels only through `answer_secret_request` and from
 /// there straight into the SSH channel.
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretRequestPayload {
@@ -227,7 +243,7 @@ impl BridgeSnapshot {
 }
 
 /// Input for creating or updating a profile. A `None` id creates a new profile.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileInput {
     pub id: Option<String>,
@@ -241,6 +257,22 @@ pub struct ProfileInput {
     pub password: Option<String>,
     #[serde(default)]
     pub clear_password: bool,
+}
+
+impl std::fmt::Debug for ProfileInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProfileInput")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("auth", &self.auth)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("clear_password", &self.clear_password)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -362,5 +394,35 @@ mod tests {
             };
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn debug_formats_redact_secrets() {
+        let key = KeyRecord {
+            id: "k1".into(),
+            label: "prod".into(),
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            source: "openssh".into(),
+            openssh_pem: "SUPER-SECRET-PEM-MATERIAL".into(),
+            created_at: 1,
+        };
+        let key_dbg = format!("{key:?}");
+        assert!(!key_dbg.contains("SUPER-SECRET-PEM-MATERIAL"));
+        assert!(key_dbg.contains("<redacted>"));
+
+        let input = ProfileInput {
+            id: Some("p1".into()),
+            label: "Staging".into(),
+            host: "192.0.2.10".into(),
+            port: 22,
+            user: "op".into(),
+            auth: AuthRef::Password,
+            password: Some("SUPER-SECRET-PASSWORD".into()),
+            clear_password: false,
+        };
+        let input_dbg = format!("{input:?}");
+        assert!(!input_dbg.contains("SUPER-SECRET-PASSWORD"));
+        assert!(input_dbg.contains("<redacted>"));
     }
 }

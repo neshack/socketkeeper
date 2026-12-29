@@ -102,8 +102,8 @@ Headless screenshots at the shipping size:
 - Rust: `cargo fmt` before committing. No `unwrap()` in command paths — return `AppError`.
 - No CSS framework. Tokens live in `src/styles.css`; adding a utility-class dependency would undo
   the world committed in `DESIGN.md`.
-- Magenta (`--channel`) is semantic: it means the channel is live. It is never chrome, never a focus
-  ring, never a decorative accent.
+- Cryptographic Mint (`--channel`, `#6effc3` dark / `#007a52` light) is semantic: it means live
+  channels and primary authorized actions. It is never chrome, never a decorative accent.
 
 ## Current state
 

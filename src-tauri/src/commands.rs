@@ -28,11 +28,13 @@ pub fn vault_create(
     state: State<'_, AppState>,
     password: String,
 ) -> Result<VaultCreated, AppError> {
+    let password = Zeroizing::new(password);
     state.vault.create(&password)
 }
 
 #[tauri::command]
 pub fn vault_unlock(state: State<'_, AppState>, password: String) -> Result<VaultStatus, AppError> {
+    let password = Zeroizing::new(password);
     state.vault.unlock(&password)
 }
 
@@ -42,6 +44,8 @@ pub fn vault_recover(
     recovery_key: String,
     new_password: String,
 ) -> Result<VaultStatus, AppError> {
+    let recovery_key = Zeroizing::new(recovery_key);
+    let new_password = Zeroizing::new(new_password);
     state.vault.recover(&recovery_key, &new_password)
 }
 
@@ -51,6 +55,8 @@ pub fn vault_change_password(
     current_password: String,
     new_password: String,
 ) -> Result<VaultStatus, AppError> {
+    let current_password = Zeroizing::new(current_password);
+    let new_password = Zeroizing::new(new_password);
     state
         .vault
         .change_password(&current_password, &new_password)
@@ -61,6 +67,7 @@ pub fn vault_regenerate_recovery_key(
     state: State<'_, AppState>,
     current_password: String,
 ) -> Result<String, AppError> {
+    let current_password = Zeroizing::new(current_password);
     state.vault.regenerate_recovery_key(&current_password)
 }
 
@@ -93,13 +100,49 @@ pub fn save_profile(
     state: State<'_, AppState>,
     input: ProfileInput,
 ) -> Result<ProfileView, AppError> {
-    state.vault.with_store_mut(|store| {
+    save_profile_to(&state, input)
+}
+
+pub(crate) fn save_profile_to(
+    state: &AppState,
+    input: ProfileInput,
+) -> Result<ProfileView, AppError> {
+    let (view, should_close) = state.vault.with_store_mut(|store| {
+        let prev_snapshot = input.id.as_deref().and_then(|id| {
+            store.profiles.iter().find(|p| p.id == id).map(|p| {
+                (
+                    p.clone(),
+                    store.passwords.get(id).map(|pw| Zeroizing::new(pw.clone())),
+                )
+            })
+        });
+        let incoming_password = input.password.clone().map(Zeroizing::new);
+        let clear_password = input.clear_password;
         let profile = apply_profile_input(store, input)?;
-        Ok(ProfileView::new(
-            &profile,
-            store.passwords.contains_key(&profile.id),
-        ))
-    })
+        let has_password = store.passwords.contains_key(&profile.id);
+        let should_close = match prev_snapshot {
+            Some((prev, prev_pw)) => {
+                let pw_changed = clear_password
+                    || incoming_password
+                        .as_deref()
+                        .filter(|v| !v.is_empty())
+                        .is_some_and(|v| prev_pw.as_deref().map(String::as_str) != Some(v))
+                    || store.passwords.get(&profile.id).map(String::as_str)
+                        != prev_pw.as_deref().map(String::as_str);
+                prev.host != profile.host
+                    || prev.port != profile.port
+                    || prev.user != profile.user
+                    || prev.auth != profile.auth
+                    || pw_changed
+            }
+            None => false,
+        };
+        Ok((ProfileView::new(&profile, has_password), should_close))
+    })?;
+    if should_close {
+        let _ = state.bridges.close(&view.id);
+    }
+    Ok(view)
 }
 
 /// The whole save path as a pure store mutation, so its rules can be tested
@@ -114,6 +157,12 @@ pub(crate) fn apply_profile_input(
     let label = input.label.trim().to_string();
     if host.is_empty() || user.is_empty() {
         return Err(AppError::Store("host and user are required".into()));
+    }
+    if host.starts_with('-') {
+        return Err(AppError::Store("the host cannot start with '-'".into()));
+    }
+    if user.starts_with('-') {
+        return Err(AppError::Store("the user cannot start with '-'".into()));
     }
     if input.port == 0 {
         return Err(AppError::Store("port must be between 1 and 65535".into()));
@@ -150,10 +199,21 @@ pub(crate) fn apply_profile_input(
             }
         }
 
-        let id = input
-            .id
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let id = match &input.id {
+            Some(raw_id) => {
+                if raw_id.is_empty()
+                    || raw_id.len() > 128
+                    || !raw_id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    || !raw_id.chars().any(|c| c.is_ascii_alphanumeric())
+                {
+                    return Err(AppError::Store("the profile id is invalid".into()));
+                }
+                raw_id.clone()
+            }
+            None => uuid::Uuid::new_v4().to_string(),
+        };
 
         // The password belongs to the profile, not to one auth kind: a key
         // profile may carry one for servers that ask for it after publickey.
@@ -213,11 +273,17 @@ pub(crate) fn apply_profile_input(
 
 #[tauri::command]
 pub fn delete_profile(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    delete_profile_from(&state, &id)
+}
+
+pub(crate) fn delete_profile_from(state: &AppState, id: &str) -> Result<(), AppError> {
     state.vault.with_store_mut(|store| {
         store.profiles.retain(|p| p.id != id);
-        store.passwords.remove(&id);
+        store.passwords.remove(id);
         Ok(())
-    })
+    })?;
+    let _ = state.bridges.close(id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -227,13 +293,30 @@ pub fn import_key_from_path(
     label: String,
     passphrase: Option<String>,
 ) -> Result<ImportedKey, AppError> {
-    let bytes = std::fs::read(&path).map_err(|e| AppError::Io(e.to_string()))?;
-    if bytes.len() > 1024 * 1024 {
+    const MAX_KEY_BYTES: u64 = 1024 * 1024;
+    let passphrase = passphrase.map(Zeroizing::new);
+    state.vault.with_store(|_| Ok(()))?;
+    let label = label.trim();
+    if label.is_empty() {
+        return Err(AppError::Store("the key label is required".into()));
+    }
+    let metadata = std::fs::metadata(&path).map_err(|e| AppError::Io(e.to_string()))?;
+    if metadata.len() > MAX_KEY_BYTES {
         return Err(AppError::BadKey("the file is too large to be a key".into()));
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| AppError::BadKey("the key file is not text".into()))?;
-    let parsed = keys::parse_key_text(&label, &text, passphrase)?;
+    let mut bytes = Zeroizing::new(std::fs::read(&path).map_err(|e| AppError::Io(e.to_string()))?);
+    if bytes.len() > MAX_KEY_BYTES as usize {
+        return Err(AppError::BadKey("the file is too large to be a key".into()));
+    }
+    let text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *bytes))
+            .map_err(|_| AppError::BadKey("the key file is not text".into()))?,
+    );
+    let parsed = keys::parse_key_text(
+        label,
+        &text,
+        passphrase.as_ref().map(|p| p.as_str().to_string()),
+    )?;
     let summary = KeySummary::from(&parsed.record);
     let converted = parsed.converted;
     let source_format = parsed.source_format;
@@ -334,6 +417,7 @@ pub(crate) fn delete_secret_from(vault: &Vault, id: &str) -> Result<(), AppError
 
 /// Reads one stored secret by id. The value is zeroized on drop and the error
 /// never interpolates it.
+#[cfg(any(windows, test))]
 pub(crate) fn stored_secret_value(store: &Store, id: &str) -> Result<Zeroizing<String>, AppError> {
     store
         .secrets
@@ -386,12 +470,15 @@ pub fn open_bridge(
     )?;
     if result.phase == "open" {
         let opened_at = result.opened_at;
-        state.vault.with_store_mut(|store| {
+        if let Err(error) = state.vault.with_store_mut(|store| {
             if let Some(stored) = store.profiles.iter_mut().find(|p| p.id == profile_id) {
                 stored.last_opened_at = opened_at;
             }
             Ok(())
-        })?;
+        }) {
+            let _ = state.bridges.close(&profile_id);
+            return Err(error);
+        }
     }
     Ok(result)
 }
@@ -409,7 +496,7 @@ pub fn close_bridge(
             .cloned()
             .ok_or(AppError::ProfileNotFound)
     })?;
-    state.bridges.close(&profile)
+    state.bridges.close(&profile.id)
 }
 
 #[tauri::command]
@@ -507,7 +594,7 @@ pub(crate) fn answer_secret_request_with(
 /// secret, and every error is written to stay free of the value itself.
 /// `stored_secret` is whatever the caller read from the vault for the chosen
 /// source: the profile password or the reusable secret behind the given id.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) fn secret_for_answer(
     stored_secret: Option<&str>,
     action: &str,
@@ -571,6 +658,7 @@ fn resolve_mcp_binary() -> (String, bool) {
             candidates.push(dir.join(&binary));
         }
     }
+    #[cfg(debug_assertions)]
     if let Some(workspace_root) = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent() {
         candidates.push(
             workspace_root
@@ -993,5 +1081,128 @@ mod tests {
         answer_secret_request_with(&state, &id, "approve", "typed", Some("retry-value")).unwrap();
         let secret = receiver.try_recv().unwrap().expect("approved after retry");
         assert_eq!(secret.as_str(), "retry-value");
+    }
+
+    #[test]
+    fn apply_profile_input_rejects_leading_dash_in_user_or_host() {
+        let mut store = store_with_key();
+
+        let mut bad_host = key_profile(None);
+        bad_host.host = "-oProxyCommand=id".into();
+        let err = apply_profile_input(&mut store, bad_host).unwrap_err();
+        assert!(err.to_string().contains("host"), "{err}");
+
+        let mut bad_user = key_profile(None);
+        bad_user.user = "-oPermitLocalCommand=yes".into();
+        let err = apply_profile_input(&mut store, bad_user).unwrap_err();
+        assert!(err.to_string().contains("user"), "{err}");
+
+        assert!(store.profiles.is_empty());
+    }
+
+    #[test]
+    fn apply_profile_input_rejects_invalid_ids() {
+        let mut store = store_with_key();
+        let too_long = "a".repeat(129);
+        for bad_id in ["", "---", "___", "../etc", "a/b", "a b", too_long.as_str()] {
+            let mut input = key_profile(None);
+            input.id = Some(bad_id.into());
+            let err = apply_profile_input(&mut store, input).unwrap_err();
+            assert!(err.to_string().contains("profile id"), "{bad_id}: {err}");
+        }
+        assert!(store.profiles.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn unix_test_state(dir: &std::path::Path) -> AppState {
+        use std::os::unix::fs::PermissionsExt;
+
+        let stub = dir.join("ssh-stub");
+        let script = r#"#!/bin/sh
+sock=""
+op=""
+argv="$*"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) sock="$2"; shift 2 ;;
+    -O) op="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
+if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
+case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
+if [ -n "$sock" ]; then : > "$sock"; sleep 30; fi
+exit 0
+"#;
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        use crate::crypto::KdfParams;
+        let vault = Arc::new(Vault::new(dir.to_path_buf()));
+        vault
+            .create_with_params(
+                "master-password",
+                KdfParams {
+                    m_cost_kib: 8 * 1024,
+                    t_cost: 1,
+                    p_cost: 1,
+                },
+            )
+            .unwrap();
+        vault
+            .with_store_mut(|store| {
+                *store = store_with_key();
+                Ok(())
+            })
+            .unwrap();
+
+        let bridges = Arc::new(BridgeManager::for_test(dir, stub));
+        AppState { vault, bridges }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_profile_closes_any_open_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = unix_test_state(dir.path());
+        let saved = save_profile_to(&state, key_profile(None)).unwrap();
+
+        let (profile, pem) = state
+            .vault
+            .with_store(|store| Ok((store.profiles[0].clone(), store.keys[0].openssh_pem.clone())))
+            .unwrap();
+        let opened = state.bridges.open(&profile, Some(&pem), None).unwrap();
+        assert_eq!(opened.phase, "open");
+        let sock = PathBuf::from(opened.socket_path.unwrap());
+        assert!(sock.exists());
+
+        delete_profile_from(&state, &saved.id).unwrap();
+
+        assert!(!sock.exists(), "socket must be revoked on delete_profile");
+        assert_eq!(state.bridges.snapshot(&profile).phase, "closed");
+        let registry = std::fs::read_to_string(dir.path().join("bridges.json")).unwrap();
+        assert!(!registry.contains(&saved.id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_profile_closes_open_bridge_when_connection_params_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = unix_test_state(dir.path());
+        save_profile_to(&state, key_profile(None)).unwrap();
+
+        let (profile, pem) = state
+            .vault
+            .with_store(|store| Ok((store.profiles[0].clone(), store.keys[0].openssh_pem.clone())))
+            .unwrap();
+        let opened = state.bridges.open(&profile, Some(&pem), None).unwrap();
+        assert_eq!(opened.phase, "open");
+
+        let mut updated = key_profile(None);
+        updated.host = "192.0.2.99".into();
+        save_profile_to(&state, updated).unwrap();
+
+        assert_eq!(state.bridges.snapshot(&profile).phase, "closed");
     }
 }

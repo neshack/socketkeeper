@@ -5,11 +5,21 @@ use crate::model::{KeyRecord, now_millis};
 
 /// Result of reading a key file: the record to store, whether a conversion
 /// happened, and the detected source format.
-#[derive(Debug)]
 pub struct ParsedKey {
     pub record: KeyRecord,
     pub converted: bool,
     pub source_format: String,
+}
+
+impl std::fmt::Debug for ParsedKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ParsedKey")
+            .field("record", &self.record)
+            .field("converted", &self.converted)
+            .field("source_format", &self.source_format)
+            .finish()
+    }
 }
 
 /// Reads a key file's text and returns a normalized OpenSSH private key.
@@ -41,8 +51,18 @@ pub fn parse_key_text(
     }
 
     if trimmed.contains("-----BEGIN OPENSSH PRIVATE KEY-----") {
-        let key = ssh_key::PrivateKey::from_openssh(trimmed)
+        let parsed = ssh_key::PrivateKey::from_openssh(trimmed)
             .map_err(|e| AppError::BadKey(describe(&e)))?;
+        let key = if parsed.is_encrypted() {
+            let pass = Zeroizing::new(passphrase.ok_or_else(|| {
+                AppError::BadKey("this OpenSSH key is encrypted and needs its passphrase".into())
+            })?);
+            parsed
+                .decrypt(pass.as_bytes())
+                .map_err(|e| AppError::BadKey(describe(&e)))?
+        } else {
+            parsed
+        };
         return build(label, &key, "openssh", false);
     }
 
@@ -68,17 +88,16 @@ fn build(
     source: &str,
     converted: bool,
 ) -> Result<ParsedKey, AppError> {
-    let openssh = key
+    let mut openssh: Zeroizing<String> = key
         .to_openssh(ssh_key::LineEnding::LF)
         .map_err(|e| AppError::BadKey(describe(&e)))?;
-    let openssh = Zeroizing::new(openssh.to_string());
     let record = KeyRecord {
         id: uuid::Uuid::new_v4().to_string(),
         label: label.to_string(),
         algorithm: key.algorithm().to_string(),
         fingerprint: key.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
         source: source.to_string(),
-        openssh_pem: openssh.to_string(),
+        openssh_pem: std::mem::take(&mut *openssh),
         created_at: now_millis(),
     };
     Ok(ParsedKey {
@@ -254,5 +273,54 @@ mod tests {
                 parsed.record.fingerprint
             );
         }
+    }
+
+    fn encrypted_openssh_fixture(passphrase: &str) -> String {
+        let key = ssh_key::PrivateKey::from_openssh(&openssh_fixture()).unwrap();
+        let kdf = ssh_key::Kdf::Bcrypt {
+            salt: vec![0x11; 16],
+            rounds: 1,
+        };
+        let encrypted = key
+            .encrypt_with(ssh_key::Cipher::Aes256Ctr, kdf, 0x1234_5678, passphrase)
+            .unwrap();
+        encrypted
+            .to_openssh(ssh_key::LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn encrypted_openssh_key_requires_passphrase() {
+        let pem = encrypted_openssh_fixture("correct-horse");
+        let err = parse_key_text("enc-ssh", &pem, None).unwrap_err();
+        assert!(matches!(err, AppError::BadKey(_)));
+        assert!(err.to_string().contains("passphrase"));
+    }
+
+    #[test]
+    fn encrypted_openssh_key_rejects_wrong_passphrase() {
+        let pem = encrypted_openssh_fixture("correct-horse");
+        let err = parse_key_text("enc-ssh", &pem, Some("wrong-horse".into())).unwrap_err();
+        assert!(matches!(err, AppError::BadKey(_)));
+    }
+
+    #[test]
+    fn encrypted_openssh_key_decrypts_with_right_passphrase() {
+        let pem = encrypted_openssh_fixture("correct-horse");
+        let parsed = parse_key_text("enc-ssh", &pem, Some("correct-horse".into())).unwrap();
+        assert!(!parsed.converted);
+        assert_eq!(parsed.source_format, "openssh");
+        let stored = ssh_key::PrivateKey::from_openssh(&parsed.record.openssh_pem).unwrap();
+        assert!(!stored.is_encrypted());
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains("BEGIN OPENSSH PRIVATE KEY"));
+    }
+
+    #[test]
+    fn rejects_classic_pem_as_unsupported() {
+        let classic = "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----\n";
+        let err = parse_key_text("classic", classic, None).unwrap_err();
+        assert!(matches!(err, AppError::UnsupportedKey));
     }
 }

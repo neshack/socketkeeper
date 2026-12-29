@@ -3,46 +3,116 @@ import type { BridgePhase } from "../lib/types";
 
 interface LockChamberProps {
   phase: BridgePhase;
+  host?: string;
+  port?: number;
   compact?: boolean;
 }
 
 const phaseDescriptions: Record<BridgePhase, string> = {
   closed: "Cámara de esclusa cerrada",
   opening: "Cámara de esclusa energizando conexión",
-  open: "Cámara de esclusa abierta con flujo de energía activo",
+  open: "Cámara de esclusa abierta con flujo de paquetes activo entre TÚ y SERVIDOR",
   stale: "Cámara de esclusa desconectada",
   failed: "Cámara de esclusa con fallo",
 };
 
+const phaseBadgeText: Record<BridgePhase, string> = {
+  closed: "CÁMARA SELLADA",
+  opening: "ENERGIZANDO",
+  open: "PUERTA ACTIVA",
+  stale: "CONEXIÓN PERDIDA",
+  failed: "ENLACE FALLIDO",
+};
+
+function truncateHost(host: string, max = 21): string {
+  return host.length > max ? `${host.slice(0, max - 1)}…` : host;
+}
+
 /**
- * Cámara de esclusa blindada con flujo energético de alta tensión.
- * Cerrada: compuertas en V sellando el paso.
- * Abriendo: compuertas en retracción con pulso de ignición.
- * Abierta: compuertas retraídas, canal energizado y corriente direccional de TÚ a SERVIDOR.
- * Perdida/Error: conducto seccionado con trama de advertencia.
+ * Cámara de esclusa cifrada estilo Cyber-Ops (Opción 1).
+ * - Cerrada: compuertas cerradas en centro, conducto inerte.
+ * - Abriendo: barrido de inducción en ámbar y compuertas en apertura.
+ * - Abierta: compuertas abiertas con pulso armónico y paquetes menta/cian viajando
+ *   de TÚ (bóveda local, sin llaves expuestas) hacia SERVIDOR.
+ * - Perdida/Error: conducto seccionado en carmesí con alerta de corte.
  */
-export function LockChamber({ phase, compact = false }: LockChamberProps) {
+export function LockChamber({
+  phase,
+  host = "servidor.remoto",
+  port = 22,
+  compact = false,
+}: LockChamberProps) {
   const id = useId();
-  const hatchId = `${id}-hatch`;
+  const conduitGradId = `${id}-conduit-grad`;
   const glowId = `${id}-glow`;
-  const coreGradId = `${id}-core-grad`;
+  const hatchId = `${id}-hatch`;
 
   const isOpen = phase === "open";
   const isOpening = phase === "opening";
-  const isStale = phase === "stale" || phase === "failed";
-  const gatesOpen = isOpen || isOpening;
+  const isBroken = phase === "stale" || phase === "failed";
 
-  const gateColor = isOpen ? "var(--channel)" : isOpening ? "var(--warn)" : "var(--ink)";
-  const gateWidth = isOpen ? 3 : 3.4;
+  const accentStroke = isOpen
+    ? "var(--channel)"
+    : isOpening
+      ? "var(--warn)"
+      : isBroken
+        ? "var(--danger)"
+        : "var(--rule-strong)";
+
+  const badgeFill = isOpen
+    ? "var(--channel-wash)"
+    : isOpening
+      ? "var(--warn-wash)"
+      : isBroken
+        ? "var(--danger-wash)"
+        : "var(--paper-sunk)";
+
+  const badgeTextColor = isOpen
+    ? "var(--channel-strong)"
+    : isOpening
+      ? "var(--warn)"
+      : isBroken
+        ? "var(--danger)"
+        : "var(--ink-3)";
+
+  const badgeStroke = isOpen
+    ? "var(--channel-border)"
+    : isOpening
+      ? "var(--warn-border)"
+      : isBroken
+        ? "var(--danger-border)"
+        : "var(--rule)";
 
   return (
     <svg
-      viewBox="0 0 720 200"
+      viewBox="0 0 680 144"
       role="img"
       aria-label={phaseDescriptions[phase]}
-      style={compact ? { maxHeight: 152 } : undefined}
+      className="cyber-chamber-svg"
+      style={compact ? { maxHeight: 132 } : undefined}
     >
       <defs>
+        <linearGradient
+          id={conduitGradId}
+          gradientUnits="userSpaceOnUse"
+          x1="176"
+          y1="73"
+          x2="504"
+          y2="73"
+        >
+          <stop offset="0%" stopColor="var(--channel)" stopOpacity="0.35" />
+          <stop offset="50%" stopColor="var(--telemetry)" stopOpacity="0.95" />
+          <stop offset="100%" stopColor="var(--channel)" stopOpacity="0.35" />
+        </linearGradient>
+
+        <filter id={glowId} x="-15%" y="-60%" width="130%" height="220%">
+          <feGaussianBlur stdDeviation="2.8" result="blur" />
+          <feMerge>
+            <feMergeNode in="blur" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+
         <pattern
           id={hatchId}
           width="8"
@@ -50,199 +120,196 @@ export function LockChamber({ phase, compact = false }: LockChamberProps) {
           patternUnits="userSpaceOnUse"
           patternTransform="rotate(45)"
         >
-          <line x1="0" y1="0" x2="0" y2="8" stroke="var(--danger)" strokeWidth="1.4" />
+          <line x1="0" y1="0" x2="0" y2="8" stroke="var(--danger)" strokeWidth="1.2" />
         </pattern>
-
-        <linearGradient id={coreGradId} x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stopColor="var(--channel)" stopOpacity="0.04" />
-          <stop offset="50%" stopColor="var(--channel)" stopOpacity="0.22" />
-          <stop offset="100%" stopColor="var(--channel)" stopOpacity="0.04" />
-        </linearGradient>
-
-        <filter id={glowId} x="-10%" y="-80%" width="120%" height="260%">
-          <feGaussianBlur stdDeviation="3.2" result="blur" />
-          <feMerge>
-            <feMergeNode in="blur" />
-            <feMergeNode in="SourceGraphic" />
-          </feMerge>
-        </filter>
       </defs>
 
-      {/* Conductos de aproximación */}
-      <line x1="0" y1="64" x2="156" y2="64" stroke="var(--rule-strong)" strokeWidth="1.2" />
-      <line x1="0" y1="136" x2="156" y2="136" stroke="var(--rule-strong)" strokeWidth="1.2" />
-      <line x1="564" y1="64" x2="720" y2="64" stroke="var(--rule-strong)" strokeWidth="1.2" />
-      <line x1="564" y1="136" x2="720" y2="136" stroke="var(--rule-strong)" strokeWidth="1.2" />
-
-      {/* Rieles guía en reposo */}
-      <line
-        x1="28"
-        y1="100"
-        x2="154"
-        y2="100"
-        stroke={isOpen ? "var(--channel)" : "var(--rule)"}
-        strokeWidth={isOpen ? "1.6" : "1"}
-        strokeDasharray={isOpen ? undefined : "4 4"}
-        opacity={isOpen ? 0.55 : 0.8}
-      />
-      <line
-        x1="566"
-        y1="100"
-        x2="692"
-        y2="100"
-        stroke={isOpen ? "var(--channel)" : "var(--rule)"}
-        strokeWidth={isOpen ? "1.6" : "1"}
-        strokeDasharray={isOpen ? undefined : "4 4"}
-        opacity={isOpen ? 0.55 : 0.8}
+      {/* Conducto central blindado */}
+      <rect
+        x="166"
+        y="52"
+        width="348"
+        height="42"
+        rx="8"
+        fill={isBroken ? `url(#${hatchId})` : "var(--chamber-track)"}
+        fillOpacity={isBroken ? 0.14 : 1}
+        stroke={isOpen ? "var(--channel-border)" : isBroken ? "var(--danger-border)" : "var(--rule)"}
+        strokeWidth="1.1"
       />
 
-      {/* Marcas de calibración en cámara */}
-      <g stroke="var(--rule-strong)" strokeWidth="1">
-        <line x1="200" y1="52" x2="200" y2="57" />
-        <line x1="280" y1="52" x2="280" y2="57" />
-        <line x1="360" y1="52" x2="360" y2="59" />
-        <line x1="440" y1="52" x2="440" y2="57" />
-        <line x1="520" y1="52" x2="520" y2="57" />
-        <line x1="200" y1="143" x2="200" y2="148" />
-        <line x1="280" y1="143" x2="280" y2="148" />
-        <line x1="360" y1="141" x2="360" y2="148" />
-        <line x1="440" y1="143" x2="440" y2="148" />
-        <line x1="520" y1="143" x2="520" y2="148" />
+      {/* Marcas de calibración técnicas */}
+      <g stroke="var(--rule)" strokeWidth="1" opacity="0.7">
+        <line x1="210" y1="52" x2="210" y2="57" />
+        <line x1="275" y1="52" x2="275" y2="57" />
+        <line x1="340" y1="52" x2="340" y2="58" />
+        <line x1="405" y1="52" x2="405" y2="57" />
+        <line x1="470" y1="52" x2="470" y2="57" />
+        <line x1="210" y1="89" x2="210" y2="94" />
+        <line x1="275" y1="89" x2="275" y2="94" />
+        <line x1="340" y1="88" x2="340" y2="94" />
+        <line x1="405" y1="89" x2="405" y2="94" />
+        <line x1="470" y1="89" x2="470" y2="94" />
       </g>
 
-      {/* Fondo de la cámara */}
-      <rect
-        x="158"
-        y="52"
-        width="404"
-        height="96"
-        fill={
-          isOpen
-            ? `url(#${coreGradId})`
-            : isOpening
-              ? "var(--warn-wash)"
-              : isStale
-                ? `url(#${hatchId})`
-                : "transparent"
-        }
-        className="chamber-fill"
-        opacity={isStale ? 0.22 : 1}
-      />
+      {/* Estado cerrado: línea inactiva y sello central */}
+      {phase === "closed" && (
+        <g>
+          <line
+            x1="178"
+            y1="73"
+            x2="502"
+            y2="73"
+            stroke="var(--rule-strong)"
+            strokeWidth="1.3"
+            strokeDasharray="4 6"
+            opacity="0.55"
+          />
+          <g stroke="var(--ink-3)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M324 58 L336 73 L324 88" fill="none" />
+            <path d="M356 58 L344 73 L356 88" fill="none" />
+          </g>
+        </g>
+      )}
 
-      {/* Muros blindados superior e inferior */}
-      <line x1="158" y1="52" x2="562" y2="52" stroke="var(--ink)" strokeWidth="2" />
-      <line x1="158" y1="148" x2="562" y2="148" stroke="var(--ink)" strokeWidth="2" />
-
-      {/* Estado abriendo: pulso de ignición */}
+      {/* Estado abriendo: pulso de ignición en ámbar */}
       {isOpening && (
         <g className="energy-ignition-sweep">
           <line
-            x1="172"
-            y1="100"
-            x2="548"
-            y2="100"
+            x1="178"
+            y1="73"
+            x2="502"
+            y2="73"
             stroke="var(--warn)"
             strokeWidth="2"
-            strokeDasharray="10 8"
+            strokeDasharray="8 6"
+            className="cyber-dash"
           />
-          <circle cx="360" cy="100" r="14" fill="none" stroke="var(--warn)" strokeWidth="1.5" />
-        </g>
-      )}
-
-      {/* Estado abierto: flujo energético de alta tensión */}
-      {isOpen && (
-        <g>
-          {/* Halo de energía central */}
-          <line
-            x1="108"
-            y1="100"
-            x2="612"
-            y2="100"
-            stroke="var(--channel)"
-            strokeWidth="5"
-            opacity="0.28"
-            filter={`url(#${glowId})`}
-          />
-          {/* Núcleo principal */}
-          <line
-            x1="108"
-            y1="100"
-            x2="612"
-            y2="100"
-            stroke="var(--channel)"
-            strokeWidth="2.2"
-            filter={`url(#${glowId})`}
-          />
-          {/* Corriente direccional rápida */}
-          <line
-            x1="122"
-            y1="100"
-            x2="598"
-            y2="100"
-            stroke="var(--channel-strong)"
-            strokeWidth="3.2"
+          <path
+            d="M276 58 L286 73 L276 88"
+            fill="none"
+            stroke="var(--warn)"
+            strokeWidth="2"
             strokeLinecap="round"
-            className="energy-flow-stream"
-          />
-          {/* Filamento armónico superior e inferior */}
-          <path
-            d="M 162 100 Q 212 83 262 100 T 362 100 T 462 100 T 558 100"
-            fill="none"
-            stroke="var(--channel-strong)"
-            strokeWidth="1.35"
-            opacity="0.82"
-            className="energy-arc-filament"
+            strokeLinejoin="round"
           />
           <path
-            d="M 162 100 Q 212 117 262 100 T 362 100 T 462 100 T 558 100"
+            d="M404 58 L394 73 L404 88"
             fill="none"
-            stroke="var(--channel)"
-            strokeWidth="1.15"
-            opacity="0.6"
-            className="energy-arc-filament"
+            stroke="var(--warn)"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
           />
-          {/* Paquetes energéticos viajando hacia el servidor */}
-          <g className="energy-packet" filter={`url(#${glowId})`}>
-            <rect x="116" y="96.5" width="14" height="7" rx="3.5" fill="var(--channel-strong)" />
-          </g>
-          <g className="energy-packet delay-1" filter={`url(#${glowId})`}>
-            <rect x="116" y="96.5" width="14" height="7" rx="3.5" fill="var(--channel-strong)" />
-          </g>
-          <g className="energy-packet delay-2" filter={`url(#${glowId})`}>
-            <rect x="116" y="96.5" width="14" height="7" rx="3.5" fill="var(--channel-strong)" />
-          </g>
         </g>
       )}
 
-      {/* Estado perdido / fallo: conducto seccionado */}
-      {isStale && (
+      {/* Estado abierto: conducto energizado, compuertas abiertas y paquetes en tránsito */}
+      {isOpen && (
         <g>
           <line
             x1="176"
-            y1="100"
-            x2="322"
-            y2="100"
-            stroke="var(--danger)"
-            strokeWidth="1.6"
-            strokeDasharray="6 5"
+            y1="73"
+            x2="504"
+            y2="73"
+            stroke={`url(#${conduitGradId})`}
+            strokeWidth="4.5"
+            opacity="0.22"
+            filter={`url(#${glowId})`}
           />
           <line
-            x1="398"
-            y1="100"
-            x2="544"
-            y2="100"
+            x1="176"
+            y1="73"
+            x2="504"
+            y2="73"
+            stroke={`url(#${conduitGradId})`}
+            strokeWidth="2"
+            strokeDasharray="6 6"
+            className="cyber-dash"
+          />
+          <g className="cyber-gate-pulse">
+            <path
+              d="M244 56 L255 73 L244 90"
+              fill="none"
+              stroke="var(--channel)"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M436 56 L425 73 L436 90"
+              fill="none"
+              stroke="var(--channel)"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </g>
+          <g>
+            <rect
+              x="178"
+              y="68"
+              width="16"
+              height="10"
+              rx="5"
+              fill="var(--channel)"
+              className="cyber-packet packet-1"
+            />
+            <rect
+              x="178"
+              y="69"
+              width="12"
+              height="8"
+              rx="4"
+              fill="var(--telemetry)"
+              className="cyber-packet packet-2"
+            />
+            <rect
+              x="178"
+              y="68"
+              width="16"
+              height="10"
+              rx="5"
+              fill="var(--channel)"
+              className="cyber-packet packet-3"
+            />
+          </g>
+        </g>
+      )}
+
+      {/* Estado perdido o fallido: conducto seccionado */}
+      {isBroken && (
+        <g>
+          <line
+            x1="178"
+            y1="73"
+            x2="306"
+            y2="73"
             stroke="var(--danger)"
             strokeWidth="1.6"
-            strokeDasharray="6 5"
+            strokeDasharray="5 5"
           />
-          <path d="M318 90 L330 110 M390 110 L402 90" stroke="var(--danger)" strokeWidth="2" />
+          <line
+            x1="374"
+            y1="73"
+            x2="502"
+            y2="73"
+            stroke="var(--danger)"
+            strokeWidth="1.6"
+            strokeDasharray="5 5"
+          />
+          <path
+            d="M302 64 L312 82 M368 82 L378 64"
+            stroke="var(--danger)"
+            strokeWidth="2"
+            strokeLinecap="round"
+          />
           <text
-            x="360"
-            y="104"
+            x="340"
+            y="77"
             textAnchor="middle"
             fill="var(--danger)"
             fontFamily="var(--mono)"
-            fontSize="10"
+            fontSize="10.5"
             fontWeight="600"
             letterSpacing="0.08em"
           >
@@ -251,121 +318,122 @@ export function LockChamber({ phase, compact = false }: LockChamberProps) {
         </g>
       )}
 
-      {/* Compuertas blindadas articuladas */}
-      <g transform="translate(162, 52)">
-        <line
-          x1="0"
-          y1="0"
-          x2="94"
-          y2="0"
-          stroke={gateColor}
-          strokeWidth={gateWidth}
-          strokeLinecap="square"
-          className="lock-gate-leaf"
-          style={{ transform: gatesOpen ? "rotate(3deg)" : "rotate(30deg)" }}
-        />
-      </g>
-      <g transform="translate(162, 148)">
-        <line
-          x1="0"
-          y1="0"
-          x2="94"
-          y2="0"
-          stroke={gateColor}
-          strokeWidth={gateWidth}
-          strokeLinecap="square"
-          className="lock-gate-leaf"
-          style={{ transform: gatesOpen ? "rotate(-3deg)" : "rotate(-30deg)" }}
-        />
-      </g>
-      <g transform="translate(558, 52)">
-        <line
-          x1="0"
-          y1="0"
-          x2="-94"
-          y2="0"
-          stroke={gateColor}
-          strokeWidth={gateWidth}
-          strokeLinecap="square"
-          className="lock-gate-leaf"
-          style={{ transform: gatesOpen ? "rotate(-3deg)" : "rotate(-30deg)" }}
-        />
-      </g>
-      <g transform="translate(558, 148)">
-        <line
-          x1="0"
-          y1="0"
-          x2="-94"
-          y2="0"
-          stroke={gateColor}
-          strokeWidth={gateWidth}
-          strokeLinecap="square"
-          className="lock-gate-leaf"
-          style={{ transform: gatesOpen ? "rotate(3deg)" : "rotate(30deg)" }}
-        />
-      </g>
-
-      {/* Postes hidráulicos de compuerta */}
-      <rect x="154" y="45" width="8" height="110" fill="var(--ink-2)" />
-      <rect x="558" y="45" width="8" height="110" fill="var(--ink-2)" />
-
-      {/* Nodos terminales TÚ y SERVIDOR */}
-      <circle
-        cx="108"
-        cy="100"
-        r="5.5"
-        fill={isOpen ? "var(--channel)" : "var(--paper-raised)"}
-        stroke={isOpen ? "var(--channel-strong)" : "var(--ink-2)"}
-        strokeWidth="1.8"
-        className={isOpen ? "node-beacon" : undefined}
-      />
-      <circle
-        cx="612"
-        cy="100"
-        r="5.5"
-        fill={isOpen ? "var(--channel)" : "var(--paper-raised)"}
-        stroke={isOpen ? "var(--channel-strong)" : "var(--ink-2)"}
-        strokeWidth="1.8"
-        className={isOpen ? "node-beacon" : undefined}
-      />
-
-      <g fill="var(--ink-3)" fontFamily="var(--mono)" fontSize="10" letterSpacing="0.06em">
-        <text x="16" y="178">
-          TÚ
-        </text>
-        <text x="704" y="178" textAnchor="end">
-          SERVIDOR
-        </text>
-      </g>
-
-      {/* Toma del socket */}
-      <line
-        x1="360"
-        y1="52"
-        x2="360"
-        y2="31"
-        stroke={isOpen ? "var(--channel)" : "var(--rule-strong)"}
-        strokeWidth={isOpen ? "1.6" : "1"}
-      />
+      {/* Etiqueta flotante de estado de esclusa */}
       <rect
-        x="353"
-        y="25"
-        width="14"
-        height="7"
-        fill={isOpen ? "var(--channel)" : "var(--paper)"}
-        stroke={isOpen ? "var(--channel-strong)" : "var(--rule-strong)"}
+        x="274"
+        y="22"
+        width="132"
+        height="22"
+        rx="11"
+        fill={badgeFill}
+        stroke={badgeStroke}
+        strokeWidth="1"
       />
       <text
-        x="360"
-        y="19"
+        x="340"
+        y="36.5"
         textAnchor="middle"
-        fill={isOpen ? "var(--channel-strong)" : "var(--ink-3)"}
+        fill={badgeTextColor}
         fontFamily="var(--mono)"
         fontSize="10"
-        fontWeight={isOpen ? "600" : "400"}
+        fontWeight="600"
+        letterSpacing="0.07em"
       >
-        control.sock
+        {phaseBadgeText[phase]}
       </text>
+
+      {/* Nodo TÚ (bóveda local) */}
+      <g transform="translate(8, 30)">
+        <rect
+          x="0"
+          y="0"
+          width="150"
+          height="86"
+          rx="10"
+          fill="var(--chamber-node)"
+          stroke={isOpen ? "var(--channel)" : accentStroke}
+          strokeWidth={isOpen ? "1.5" : "1.2"}
+        />
+        <text
+          x="75"
+          y="31"
+          textAnchor="middle"
+          fill={isOpen ? "var(--channel-strong)" : "var(--ink)"}
+          fontFamily="var(--sans)"
+          fontSize="14"
+          fontWeight="700"
+          letterSpacing="0.04em"
+        >
+          TÚ
+        </text>
+        <text
+          x="75"
+          y="50"
+          textAnchor="middle"
+          fill="var(--ink)"
+          fontFamily="var(--sans)"
+          fontSize="11.5"
+          fontWeight="600"
+        >
+          Bóveda local
+        </text>
+        <text
+          x="75"
+          y="69"
+          textAnchor="middle"
+          fill="var(--ink-3)"
+          fontFamily="var(--mono)"
+          fontSize="9.8"
+        >
+          Sin llaves expuestas
+        </text>
+      </g>
+
+      {/* Nodo SERVIDOR */}
+      <g transform="translate(522, 30)">
+        <rect
+          x="0"
+          y="0"
+          width="150"
+          height="86"
+          rx="10"
+          fill="var(--chamber-node)"
+          stroke={isOpen ? "var(--telemetry)" : isBroken ? "var(--danger)" : "var(--rule-strong)"}
+          strokeWidth={isOpen ? "1.5" : "1.2"}
+        />
+        <text
+          x="75"
+          y="31"
+          textAnchor="middle"
+          fill={isOpen ? "var(--telemetry)" : isBroken ? "var(--danger)" : "var(--ink)"}
+          fontFamily="var(--sans)"
+          fontSize="14"
+          fontWeight="700"
+          letterSpacing="0.04em"
+        >
+          SERVIDOR
+        </text>
+        <text
+          x="75"
+          y="50"
+          textAnchor="middle"
+          fill="var(--ink)"
+          fontFamily="var(--mono)"
+          fontSize="10.2"
+        >
+          {truncateHost(host)}
+        </text>
+        <text
+          x="75"
+          y="69"
+          textAnchor="middle"
+          fill="var(--ink-3)"
+          fontFamily="var(--mono)"
+          fontSize="10"
+        >
+          Puerto :{port}
+        </text>
+      </g>
     </svg>
   );
 }

@@ -32,8 +32,22 @@ export function translateError(raw: string): string {
       "Un perfil todavía usa esta llave; cámbiala primero en el perfil.",
     "this PuTTY key is encrypted and needs its passphrase":
       "Esta llave PuTTY está cifrada y necesita su passphrase.",
+    "this OpenSSH key is encrypted and needs its passphrase":
+      "Esta llave OpenSSH está cifrada y necesita su passphrase.",
     "the file does not look like a private key":
       "El archivo no parece una llave privada SSH válida.",
+    "stored vault data is corrupted":
+      "Los datos guardados en la bóveda están dañados.",
+    "secret approval is only available on the Windows transport":
+      "La aprobación de secretos solo está disponible en el transporte de Windows.",
+    "the Windows transport is unavailable":
+      "El transporte de Windows no está disponible.",
+    "vault lock poisoned":
+      "El estado interno de la bóveda quedó bloqueado.",
+    "encryption failed":
+      "Error de cifrado en la bóveda.",
+    "bad nonce length":
+      "Longitud de nonce inválida.",
     "this profile's key is missing from the vault":
       "Falta la llave de este perfil en la bóveda.",
     "this profile's password is missing from the vault":
@@ -63,7 +77,10 @@ export function translateError(raw: string): string {
   if (direct) return direct;
 
   if (trimmed.startsWith("that key could not be read: ")) {
-    return `No se pudo leer esa llave: ${trimmed.slice("that key could not be read: ".length)}`;
+    const rest = trimmed.slice("that key could not be read: ".length);
+    const mappedRest = exact[rest];
+    if (mappedRest) return `No se pudo leer esa llave: ${mappedRest}`;
+    return `No se pudo leer esa llave: ${rest}`;
   }
   if (trimmed.startsWith("bridge failed: ")) {
     const rest = trimmed.slice("bridge failed: ".length);

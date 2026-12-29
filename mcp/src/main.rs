@@ -95,10 +95,10 @@ impl Context {
     }
 
     /// The `socketkeeper-ssh` client that speaks to a russh bridge endpoint.
-    /// Returns the resolved path and whether it currently exists on disk.
+    /// Returns the resolved path and whether it currently exists as a regular file.
     fn client_binary(&self) -> (PathBuf, bool) {
         match &self.client {
-            Some(path) => (path.clone(), path.exists()),
+            Some(path) => (path.clone(), path.is_file()),
             None => resolve_client_binary(),
         }
     }
@@ -126,7 +126,9 @@ fn resolve_registry_path(
     platform_default: &Path,
 ) -> PathBuf {
     if let Some(value) = registry_override {
-        return PathBuf::from(value);
+        if !value.trim().is_empty() {
+            return PathBuf::from(value);
+        }
     }
     if let Some(value) = data_dir_override {
         if !value.trim().is_empty() {
@@ -297,7 +299,7 @@ fn resolve_client_binary_from(
         );
     }
     for candidate in &candidates {
-        if candidate.exists() {
+        if candidate.is_file() {
             return (candidate.clone(), true);
         }
     }
@@ -461,17 +463,26 @@ fn is_russh(entry: &RegistryEntry) -> bool {
     entry.transport.as_deref() == Some("russh")
 }
 
-/// The exact pre-russh ssh argv for a mux bridge. Byte-identical to the
-/// command this server has always spawned; changing it would change the
-/// mux transport's observable behavior.
+/// OpenSSH argv for a mux bridge. Isolates OpenSSH from user config and
+/// refuses any direct authentication fallback (`BatchMode=yes`,
+/// `ControlMaster=no`, `PreferredAuthentications=none`) so a dead or revoked
+/// control socket never falls back to keys or agent; `--` prevents a leading
+/// `-` in `user` from being parsed as an option.
 fn mux_argv(entry: &RegistryEntry, command: &str) -> Vec<String> {
     vec![
+        "-F".to_string(),
+        "/dev/null".to_string(),
         "-S".to_string(),
         entry.socket_path.clone(),
         "-p".to_string(),
         entry.port.to_string(),
         "-o".to_string(),
         "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ControlMaster=no".to_string(),
+        "-o".to_string(),
+        "PreferredAuthentications=none".to_string(),
+        "--".to_string(),
         format!("{}@{}", entry.user, entry.host),
         command.to_string(),
     ]
@@ -610,7 +621,7 @@ fn append_command_log_at(
     duration_ms: i64,
 ) {
     let truncated: String = command.chars().take(MAX_COMMAND_CHARS).collect();
-    let line = json!({
+    let mut line = json!({
         "ts": now_millis(),
         "profileId": profile_id,
         "label": label,
@@ -620,17 +631,21 @@ fn append_command_log_at(
         "durationMs": duration_ms,
     })
     .to_string();
+    line.push('\n');
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let result = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| {
-            writeln!(file, "{line}")?;
-            file.flush()
-        });
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = options.open(path).and_then(|mut file| {
+        file.write_all(line.as_bytes())?;
+        file.flush()
+    });
     let _ = result;
 }
 
@@ -746,7 +761,6 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
             &client,
             &command_argv(bridge, command),
             Duration::from_secs(timeout),
-            &short_token(&bridge.profile_id),
             "socketkeeper-ssh",
         )?;
         return Ok(format_captured(&captured));
@@ -764,7 +778,6 @@ fn run_command(arguments: &Value, context: &Context) -> Result<String, String> {
         context.ssh()?,
         &command_argv(bridge, command),
         Duration::from_secs(timeout),
-        &short_token(&bridge.profile_id),
         "ssh",
     )?;
     append_command_log(
@@ -948,12 +961,10 @@ fn ping_russh_bridge(context: &Context, entry: &RegistryEntry) -> PingOutcome {
     if !exists {
         return PingOutcome::MissingClient;
     }
-    let token = format!("{}-ping", short_token(&entry.profile_id));
     match run_with_capture(
         &client,
         &russh_ping_argv(entry),
         Duration::from_secs(PING_TIMEOUT_SECS),
-        &token,
         "socketkeeper-ssh",
     ) {
         Ok(captured) if captured.code == 0 => PingOutcome::Ok,
@@ -968,89 +979,94 @@ struct CapturedOutput {
     stderr: String,
 }
 
-/// Spawns `program` with `args`, capturing stdout/stderr to private scratch
-/// files and polling `try_wait` until `timeout`, killing the child at the
-/// deadline. Shared by the mux ssh spawn, the russh client spawn, and the
-/// russh ping; `label` only names the program in spawn/wait errors, so the
-/// mux path keeps its historical `Could not start ssh:` wording.
+/// Spawns `program` with `args`, draining stdout and stderr concurrently over
+/// bounded pipes (`MAX_CAPTURE` bytes retained per stream, excess discarded so
+/// the child never blocks on a full pipe), and polls `try_wait` until
+/// `timeout`, killing and reaping the child at the deadline or on wait error.
 fn run_with_capture(
     program: &Path,
     args: &[String],
     timeout: Duration,
-    token: &str,
     label: &str,
 ) -> Result<CapturedOutput, String> {
-    let scratch =
-        std::env::temp_dir().join(format!("socketkeeper-mcp-{}-{token}", std::process::id()));
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch)
-        .map_err(|_| "Could not prepare a scratch directory.".to_string())?;
-    restrict(&scratch, 0o700)?;
-
-    let out_path = scratch.join("stdout");
-    let err_path = scratch.join("stderr");
-    let out = match create_private(&out_path) {
-        Ok(file) => file,
-        Err(_) => {
-            let _ = fs::remove_dir_all(&scratch);
-            return Err("Could not capture output.".to_string());
-        }
-    };
-    let err = match create_private(&err_path) {
-        Ok(file) => file,
-        Err(_) => {
-            let _ = fs::remove_dir_all(&scratch);
-            return Err("Could not capture output.".to_string());
-        }
-    };
-
     let mut child_command = Command::new(program);
     child_command
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(out))
-        .stderr(Stdio::from(err));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     hide_console(&mut child_command);
-    let mut child = match child_command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&scratch);
-            return Err(format!("Could not start {label}: {error}"));
-        }
-    };
+    let mut child = child_command
+        .spawn()
+        .map_err(|error| format!("Could not start {label}: {error}"))?;
+
+    let stdout_thread = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_capped(pipe)));
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || drain_capped(pipe)));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = fs::remove_dir_all(&scratch);
                     return Err(format!(
                         "The command did not finish within {} seconds.",
                         timeout.as_secs()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                std::thread::sleep(Duration::from_millis(20).min(remaining));
             }
             Err(error) => {
-                let _ = fs::remove_dir_all(&scratch);
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("Could not wait for {label}: {error}"));
             }
         }
     };
 
-    let stdout = read_capped(&out_path);
-    let stderr = read_capped(&err_path);
-    let _ = fs::remove_dir_all(&scratch);
+    let stdout = stdout_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
 
     Ok(CapturedOutput {
         code: status.code().unwrap_or(-1),
         stdout,
         stderr,
     })
+}
+
+/// Drains a pipe to EOF, keeping at most `MAX_CAPTURE` bytes in memory while
+/// discarding the rest so a chatty child never blocks on a full pipe buffer.
+fn drain_capped<R: std::io::Read>(mut reader: R) -> String {
+    let cap = MAX_CAPTURE as usize;
+    let mut kept = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                if kept.len() < cap {
+                    let room = cap - kept.len();
+                    kept.extend_from_slice(&buffer[..count.min(room)]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 /// The tool text for a finished command, unchanged since the mux-only
@@ -1072,49 +1088,6 @@ fn format_captured(captured: &CapturedOutput) -> String {
         }
     }
     text
-}
-
-/// Keeps a profile id from becoming a path fragment or a shard separator.
-fn short_token(id: &str) -> String {
-    id.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(16)
-        .collect()
-}
-
-#[cfg(unix)]
-fn restrict(path: &Path, mode: u32) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|_| "Could not secure the scratch directory.".to_string())
-}
-
-#[cfg(not(unix))]
-fn restrict(_path: &Path, _mode: u32) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn create_private(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::PermissionsExt;
-    let file = fs::File::create(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(file)
-}
-
-#[cfg(not(unix))]
-fn create_private(path: &Path) -> std::io::Result<fs::File> {
-    fs::File::create(path)
-}
-
-fn read_capped(path: &Path) -> String {
-    use std::io::Read;
-    let Ok(file) = fs::File::open(path) else {
-        return String::new();
-    };
-    let mut buffer = Vec::new();
-    let _ = file.take(MAX_CAPTURE).read_to_end(&mut buffer);
-    String::from_utf8_lossy(&buffer).to_string()
 }
 
 #[cfg(test)]
@@ -1336,12 +1309,19 @@ mod tests {
     #[test]
     fn command_argv_keeps_mux_ssh_argv_unchanged() {
         let expected: Vec<String> = [
+            "-F",
+            "/dev/null",
             "-S",
             "/tmp/control.sock",
             "-p",
             "2222",
             "-o",
             "BatchMode=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "PreferredAuthentications=none",
+            "--",
             "deploy@roadmap2.example.mx",
             "uptime",
         ]
@@ -1354,6 +1334,39 @@ mod tests {
         let entry = test_entry(Some("mux"), "/tmp/control.sock");
         assert!(!is_russh(&entry));
         assert_eq!(command_argv(&entry, "uptime"), expected);
+    }
+
+    #[test]
+    fn mux_argv_prevents_direct_auth_fallback_and_option_injection() {
+        let mut entry = test_entry(None, "/tmp/control.sock");
+        entry.user = "-oProxyCommand=evil".into();
+        let argv = mux_argv(&entry, "id");
+        assert!(
+            argv.windows(2).any(|w| w == ["-F", "/dev/null"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|w| w == ["-o", "ControlMaster=no"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "PreferredAuthentications=none"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|w| w == ["-o", "BatchMode=yes"]),
+            "{argv:?}"
+        );
+        let dash_dash = argv
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("-- separator");
+        assert_eq!(
+            argv[dash_dash + 1],
+            "-oProxyCommand=evil@roadmap2.example.mx"
+        );
+        assert_eq!(argv[dash_dash + 2], "id");
     }
 
     #[test]
@@ -1472,6 +1485,25 @@ mod tests {
     }
 
     #[test]
+    fn client_resolution_ignores_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_dir = dir.path().join("client-dir");
+        fs::create_dir_all(&env_dir).unwrap();
+        let (path, exists) =
+            resolve_client_binary_from(Some(env_dir.clone()), None, Some(dir.path().join("ws")));
+        assert!(!exists);
+        assert_eq!(path, env_dir);
+
+        let context = Context {
+            registry_path: dir.path().join("bridges.json"),
+            ssh: None,
+            client: Some(env_dir),
+            relay_dir: None,
+        };
+        assert!(!context.client_binary().1);
+    }
+
+    #[test]
     fn list_skips_a_russh_bridge_when_the_client_is_missing() {
         let (dir, mut context) = fixture(Some(REGISTRY_RUSSH), true);
         context.client = Some(dir.path().join("no-such-client"));
@@ -1563,6 +1595,45 @@ mod tests {
         let second: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(second["command"], "id");
         assert_eq!(second["exitCode"], 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_capture_caps_output_and_drains_excess_without_blocking() {
+        let args = vec![
+            "-c".to_string(),
+            "dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'a'; \
+             dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'b' >&2"
+                .to_string(),
+        ];
+        let captured =
+            run_with_capture(Path::new("/bin/sh"), &args, Duration::from_secs(5), "sh").unwrap();
+        assert_eq!(captured.code, 0);
+        assert_eq!(captured.stdout.len(), MAX_CAPTURE as usize);
+        assert_eq!(captured.stderr.len(), MAX_CAPTURE as usize);
+        assert!(captured.stdout.bytes().all(|b| b == b'a'));
+        assert!(captured.stderr.bytes().all(|b| b == b'b'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_capture_enforces_timeout() {
+        let args = vec!["-c".to_string(), "sleep 10".to_string()];
+        let err = run_with_capture(
+            Path::new("/bin/sh"),
+            &args,
+            Duration::from_millis(100),
+            "sh",
+        )
+        .err()
+        .expect("timed-out process should error");
+        assert!(err.contains("did not finish within"), "{err}");
     }
 
     #[test]
@@ -1607,6 +1678,19 @@ mod tests {
         assert_eq!(resolve_registry_path(None, Some(""), &platform), platform);
         assert_eq!(
             resolve_registry_path(None, Some("   "), &platform),
+            platform
+        );
+    }
+
+    #[test]
+    fn registry_path_treats_empty_registry_override_as_unset() {
+        let platform = PathBuf::from("/platform").join("bridges.json");
+        assert_eq!(
+            resolve_registry_path(Some(""), Some("/data"), &platform),
+            PathBuf::from("/data").join("bridges.json")
+        );
+        assert_eq!(
+            resolve_registry_path(Some("   "), None, &platform),
             platform
         );
     }

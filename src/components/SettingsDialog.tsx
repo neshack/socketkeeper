@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { copyText, errorText } from "../lib/api";
 import { downloadRecoveryKit } from "../lib/recovery";
 import type { AutoLockMinutes, ThemePreference, VaultStatus } from "../lib/types";
@@ -28,8 +28,18 @@ export function SettingsDialog({
   const [recoveryPass, setRecoveryPass] = useState("");
   const [generatedKey, setGeneratedKey] = useState<string | null>(null);
   const [copiedRec, setCopiedRec] = useState(false);
+  const [copyRecError, setCopyRecError] = useState<string | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const [currPass, setCurrPass] = useState("");
   const [nextPass, setNextPass] = useState("");
@@ -87,7 +97,13 @@ export function SettingsDialog({
     currPass.length > 0 && nextPass.length >= 8 && nextPass === confirmPass && !passBusy;
 
   return (
-    <div className="overlay" role="presentation" onMouseDown={onClose}>
+    <div
+      className="overlay"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (!busy && event.target === event.currentTarget) onClose();
+      }}
+    >
       <div
         className="dialog"
         role="dialog"
@@ -184,7 +200,18 @@ export function SettingsDialog({
                   onClick={async () => {
                     if (await copyText(generatedKey)) {
                       setCopiedRec(true);
-                      window.setTimeout(() => setCopiedRec(false), 1800);
+                      setCopyRecError(null);
+                      if (copyTimerRef.current !== null) {
+                        window.clearTimeout(copyTimerRef.current);
+                      }
+                      copyTimerRef.current = window.setTimeout(() => {
+                        setCopiedRec(false);
+                        copyTimerRef.current = null;
+                      }, 1800);
+                    } else {
+                      setCopyRecError(
+                        "No se pudo copiar al portapapeles. Selecciónala manualmente o descarga el kit.",
+                      );
                     }
                   }}
                 >
@@ -200,6 +227,11 @@ export function SettingsDialog({
                   Descargar kit (.txt)
                 </button>
               </div>
+              {copyRecError && (
+                <div className="alert" role="alert" style={{ marginTop: 10, marginBottom: 0 }}>
+                  <span>{copyRecError}</span>
+                </div>
+              )}
               <p className="hint" style={{ marginTop: 8, marginBottom: 0 }}>
                 Guarda esta clave ahora. La clave anterior (si existía) dejó de ser válida.
               </p>

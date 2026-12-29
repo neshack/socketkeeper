@@ -64,7 +64,7 @@ function readThemePref(): ThemePreference {
   } catch {
     // ignorar
   }
-  return "system";
+  return "dark";
 }
 
 function readAutoLockPref(): AutoLockMinutes {
@@ -88,6 +88,16 @@ function readRailCollapsedPref(): boolean {
   }
 }
 
+function readActivityOpenPref(): boolean {
+  try {
+    const raw = localStorage.getItem("sk.panel.activity");
+    if (raw !== null) return raw === "true";
+  } catch {
+    // ignorar
+  }
+  return typeof window === "undefined" ? true : window.innerWidth >= 1080;
+}
+
 export default function App() {
   const [status, setStatus] = useState<VaultStatus | null>(null);
   const [pendingRecoveryKey, setPendingRecoveryKey] = useState<string | null>(null);
@@ -109,12 +119,12 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [dialogBusy, setDialogBusy] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
-  const [bridgeBusy, setBridgeBusy] = useState<string | null>(null);
+  const [bridgeBusy, setBridgeBusy] = useState<Set<string>>(() => new Set());
   const [killAllBusy, setKillAllBusy] = useState(false);
   const [bridgeError, setBridgeError] = useState<string | null>(null);
   const [secretListBusy, setSecretListBusy] = useState(false);
   const [secretListError, setSecretListError] = useState<string | null>(null);
-  const [activityOpen, setActivityOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState<boolean>(readActivityOpenPref);
   const [secretRequest, setSecretRequest] = useState<SecretRequest | null>(null);
   const [secretBusy, setSecretBusy] = useState(false);
   const [secretError, setSecretError] = useState<string | null>(null);
@@ -122,8 +132,45 @@ export default function App() {
   const idleRef = useRef<number>(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const secretIdRef = useRef<string | null>(null);
+  const bridgeBusyRef = useRef<Set<string>>(new Set());
 
   const unlocked = status?.state === "unlocked" && pendingRecoveryKey === null;
+
+  const addBridgeBusy = useCallback((profileId: string) => {
+    const next = new Set(bridgeBusyRef.current);
+    next.add(profileId);
+    bridgeBusyRef.current = next;
+    setBridgeBusy(next);
+  }, []);
+
+  const removeBridgeBusy = useCallback((profileId: string) => {
+    const next = new Set(bridgeBusyRef.current);
+    next.delete(profileId);
+    bridgeBusyRef.current = next;
+    setBridgeBusy(next);
+  }, []);
+
+  const resetLockedState = useCallback((nextStatus: VaultStatus) => {
+    setStatus(nextStatus);
+    setPendingRecoveryKey(null);
+    setProfiles([]);
+    setKeys([]);
+    setSecrets([]);
+    setSelectedId(null);
+    setSelectedSecretId(null);
+    setSecretListError(null);
+    setBridges({});
+    bridgeBusyRef.current = new Set();
+    setBridgeBusy(new Set());
+    setMcpInfo(null);
+    setDialog(null);
+    setSecretRequest(null);
+    setSecretError(null);
+    setBridgeError(null);
+    setSearchQuery("");
+    setDialogError(null);
+    setAuthError(null);
+  }, []);
 
   useEffect(() => {
     secretIdRef.current = secretRequest?.id ?? null;
@@ -161,6 +208,15 @@ export default function App() {
       // ignorar
     }
   }, [railCollapsed]);
+
+  useEffect(() => {
+    if (!unlocked) return;
+    try {
+      localStorage.setItem("sk.panel.activity", String(activityOpen));
+    } catch {
+      // ignorar
+    }
+  }, [activityOpen, unlocked]);
 
   const loadWorkspace = useCallback(async () => {
     const [nextProfiles, nextKeys, nextBridges, nextMcp] = await Promise.all([
@@ -271,15 +327,50 @@ export default function App() {
 
   useEffect(() => {
     if (!unlocked) return;
+    let cancelled = false;
     const timer = window.setInterval(() => {
       Promise.all([api.bridgeStates(), api.mcpConfig()])
         .then(([states, nextMcp]) => {
-          setBridges(Object.fromEntries(states.map((state) => [state.profileId, state])));
+          if (cancelled) return;
+          setBridges((current) => {
+            const next: Record<string, BridgeSnapshot> = {};
+            const busyIds = bridgeBusyRef.current;
+            for (const state of states) {
+              const prev = current[state.profileId];
+              if (
+                busyIds.has(state.profileId) &&
+                prev?.phase === "opening" &&
+                state.phase === "closed"
+              ) {
+                next[state.profileId] = prev;
+              } else if (
+                prev?.phase === "failed" &&
+                state.phase !== "open" &&
+                state.phase !== "stale"
+              ) {
+                next[state.profileId] = prev;
+              } else {
+                next[state.profileId] = state;
+              }
+            }
+            for (const [id, prev] of Object.entries(current)) {
+              if (
+                !next[id] &&
+                ((busyIds.has(id) && prev.phase === "opening") || prev.phase === "failed")
+              ) {
+                next[id] = prev;
+              }
+            }
+            return next;
+          });
           setMcpInfo(nextMcp);
         })
         .catch(() => undefined);
     }, POLL_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [unlocked]);
 
   useEffect(() => {
@@ -296,19 +387,7 @@ export default function App() {
         api
           .vaultLock()
           .then((next) => {
-            setStatus(next);
-            setPendingRecoveryKey(null);
-            setProfiles([]);
-            setKeys([]);
-            setSecrets([]);
-            setSelectedSecretId(null);
-            setSecretListError(null);
-            setBridges({});
-            setMcpInfo(null);
-            setDialog(null);
-            setActivityOpen(false);
-            setSecretRequest(null);
-            setSecretError(null);
+            resetLockedState(next);
           })
           .catch(() => undefined);
       }
@@ -317,31 +396,19 @@ export default function App() {
       events.forEach((event) => window.removeEventListener(event, bump));
       window.clearInterval(timer);
     };
-  }, [unlocked, autoLockMinutes]);
+  }, [unlocked, autoLockMinutes, resetLockedState]);
 
   const handleLock = useCallback(async () => {
     try {
-      setStatus(await api.vaultLock());
-      setPendingRecoveryKey(null);
-      setProfiles([]);
-      setKeys([]);
-      setSecrets([]);
-      setSelectedSecretId(null);
-      setSecretListError(null);
-      setBridges({});
-      setMcpInfo(null);
-      setDialog(null);
-      setActivityOpen(false);
-      setSecretRequest(null);
-      setSecretError(null);
+      resetLockedState(await api.vaultLock());
     } catch (error) {
       setBridgeError(errorText(error));
     }
-  }, []);
+  }, [resetLockedState]);
 
   // Atajos globales: ⌘B barra lateral, ⌘K buscar perfil, ⌘L bloquear bóveda
   useEffect(() => {
-    if (!unlocked) return;
+    if (!unlocked || dialog !== null || secretRequest !== null) return;
     function onKey(event: KeyboardEvent) {
       if (!(event.metaKey || event.ctrlKey)) return;
       const key = event.key.toLowerCase();
@@ -359,7 +426,7 @@ export default function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [unlocked, handleLock]);
+  }, [unlocked, dialog, secretRequest, handleLock]);
 
   function cycleTheme() {
     setTheme((prev) => (prev === "system" ? "light" : prev === "light" ? "dark" : "system"));
@@ -407,7 +474,8 @@ export default function App() {
   }
 
   async function handleOpenBridge(profileId: string) {
-    setBridgeBusy(profileId);
+    if (bridgeBusyRef.current.has(profileId)) return;
+    addBridgeBusy(profileId);
     setBridgeError(null);
     setBridges((current) => ({
       ...current,
@@ -416,26 +484,37 @@ export default function App() {
     try {
       const snapshot = await api.openBridge(profileId);
       setBridges((current) => ({ ...current, [profileId]: snapshot }));
-      const [refreshed, nextMcp] = await Promise.all([api.listProfiles(), api.mcpConfig()]);
-      setProfiles(refreshed);
-      setMcpInfo(nextMcp);
+      try {
+        const [refreshed, nextMcp] = await Promise.all([api.listProfiles(), api.mcpConfig()]);
+        setProfiles(refreshed);
+        setMcpInfo(nextMcp);
+      } catch {
+        // Un error al refrescar metadatos no debe marcar como fallido un puente activo.
+      }
     } catch (error) {
+      const rawDetail =
+        typeof error === "string"
+          ? error
+          : error instanceof Error
+            ? error.message
+            : "Algo salió mal. Intenta de nuevo.";
       setBridges((current) => ({
         ...current,
         [profileId]: {
           ...closedSnapshot(profileId),
           phase: "failed",
-          detail: errorText(error),
+          detail: rawDetail,
         },
       }));
       setBridgeError(errorText(error));
     } finally {
-      setBridgeBusy(null);
+      removeBridgeBusy(profileId);
     }
   }
 
   async function handleCloseBridge(profileId: string) {
-    setBridgeBusy(profileId);
+    if (bridgeBusyRef.current.has(profileId)) return;
+    addBridgeBusy(profileId);
     setBridgeError(null);
     try {
       const snapshot = await api.closeBridge(profileId);
@@ -444,7 +523,7 @@ export default function App() {
     } catch (error) {
       setBridgeError(errorText(error));
     } finally {
-      setBridgeBusy(null);
+      removeBridgeBusy(profileId);
     }
   }
 
@@ -483,7 +562,8 @@ export default function App() {
     );
     if (!confirmed) return;
     try {
-      if (bridges[profile.id]?.phase === "open") {
+      const phase = bridges[profile.id]?.phase;
+      if (phase === "open" || phase === "stale" || phase === "opening") {
         await api.closeBridge(profile.id);
       }
       await api.deleteProfile(profile.id);
@@ -648,6 +728,7 @@ export default function App() {
         onConfirmRecoverySaved={() => setPendingRecoveryKey(null)}
         onUnlock={handleUnlock}
         onRecover={handleRecover}
+        onClearError={() => setAuthError(null)}
       />
     );
   }
@@ -657,12 +738,22 @@ export default function App() {
     theme === "dark" ? "Tema: Oscuro" : theme === "light" ? "Tema: Claro" : "Tema: Sistema";
 
   return (
-    <div className="app" data-rail-collapsed={railCollapsed}>
+    <div
+      className="app"
+      data-rail-collapsed={railCollapsed}
+      data-activity-open={activityOpen}
+    >
       <header className="titlebar" data-tauri-drag-region>
         <div className="brand">
+          <div className="brand-mark">
+            <span className="brand-badge" data-tone={usage > 0 ? "live" : "sealed"} aria-hidden="true">
+              <Icon name="shieldLock" size={16} />
+            </span>
+            <strong>Socketkeeper</strong>
+          </div>
           <button
             type="button"
-            className="icon-btn"
+            className="icon-btn icon-btn-glass"
             aria-label={railCollapsed ? "Mostrar barra lateral" : "Colapsar barra lateral"}
             title={
               railCollapsed
@@ -672,12 +763,8 @@ export default function App() {
             onClick={() => setRailCollapsed((prev) => !prev)}
           >
             <Icon name="sidebar" size={15} />
+            <span className="kbd-hint mono">{modKey}B</span>
           </button>
-          <strong>Socketkeeper</strong>
-          <span className="brand-meta">
-            {profiles.length} {profiles.length === 1 ? "perfil" : "perfiles"} · {keys.length}{" "}
-            {keys.length === 1 ? "llave" : "llaves"}
-          </span>
         </div>
 
         <div className="tools">
@@ -689,26 +776,32 @@ export default function App() {
               onClick={handleCloseAllBridges}
               title="Cerrar todos los puentes y destruir sus sockets"
             >
-              {killAllBusy ? <Icon name="loader" size={13} /> : <Icon name="power" size={13} />}
+              {killAllBusy ? <Icon name="loader" size={13} /> : <Icon name="warning" size={13} />}
               Revocar todos ({usage})
             </button>
           )}
           <button
             type="button"
-            className="icon-btn"
-            title="Actividad"
+            className="icon-btn icon-btn-telemetry"
+            title="Mostrar u ocultar panel de actividad"
             aria-pressed={activityOpen}
             onClick={() => setActivityOpen((prev) => !prev)}
           >
-            <Icon name="activity" size={14} />
+            <Icon name="terminal" size={14} />
             <span>Actividad</span>
-          </button>
-          <button type="button" className="icon-btn" title={themeTitle} onClick={cycleTheme}>
-            <Icon name={themeIcon} size={14} />
           </button>
           <button
             type="button"
-            className="icon-btn"
+            className="icon-btn icon-btn-glass icon-btn-square"
+            aria-label={themeTitle}
+            title={themeTitle}
+            onClick={cycleTheme}
+          >
+            <Icon name={themeIcon} size={15} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn icon-btn-glass"
             title={
               status.hasRecoveryKey
                 ? "Ajustes de bóveda e interfaz"
@@ -725,12 +818,13 @@ export default function App() {
           </button>
           <button
             type="button"
-            className="icon-btn"
+            className="icon-btn icon-btn-glass icon-btn-lock"
             title={`Bloquear bóveda (${modKey}L)`}
             onClick={handleLock}
           >
             <Icon name="lock" size={14} />
             <span>Bloquear</span>
+            <span className="kbd-hint mono">{modKey}L</span>
           </button>
         </div>
       </header>
@@ -788,11 +882,12 @@ export default function App() {
             />
           ) : selected && selectedBridge ? (
             <BridgeDetail
+              key={selected.id}
               profile={selected}
               keyRecord={selectedKey}
               bridge={selectedBridge}
               mcpInfo={mcpInfo}
-              busy={bridgeBusy === selected.id}
+              busy={bridgeBusy.has(selected.id)}
               error={bridgeError}
               onOpen={() => handleOpenBridge(selected.id)}
               onClose={() => handleCloseBridge(selected.id)}
@@ -804,18 +899,8 @@ export default function App() {
             />
           ) : (
             <div className="empty">
-              <div style={{ width: 440, maxWidth: "100%", marginBottom: 18 }}>
-                <div
-                  className="drawing"
-                  style={{
-                    border: "1px solid var(--rule)",
-                    borderRadius: "var(--radius)",
-                    background: "var(--paper-raised)",
-                    overflow: "hidden",
-                  }}
-                >
-                  <LockChamber phase="closed" compact />
-                </div>
+              <div className="empty-chamber">
+                <LockChamber phase="closed" compact />
               </div>
               <h2>Aún no hay ningún puente</h2>
               <p>
@@ -836,6 +921,8 @@ export default function App() {
             </div>
           )}
         </main>
+
+        <ActivityPanel open={activityOpen} onClose={() => setActivityOpen(false)} />
       </div>
 
       {dialog?.kind === "profile" && (
@@ -885,10 +972,6 @@ export default function App() {
           }}
           onClose={() => setDialog(null)}
         />
-      )}
-
-      {activityOpen && (
-        <ActivityPanel open={activityOpen} onClose={() => setActivityOpen(false)} />
       )}
 
       {secretRequest && (
