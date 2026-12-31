@@ -2,6 +2,17 @@
 
 **Español:** [README.es.md](README.es.md)
 
+[![Latest release](https://img.shields.io/github/v/release/neshack/socketkeeper?style=flat-square&label=release)](https://github.com/neshack/socketkeeper/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-6effc3?style=flat-square)](LICENSE)
+![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-7bd0ff?style=flat-square)
+![Tauri v2 + Rust](https://img.shields.io/badge/Tauri%20v2-Rust-24c8db?style=flat-square&logo=tauri&logoColor=white)
+
+<p align="center">
+  <img src="docs/screenshots/socketkeeper-dark.png" width="100%" alt="Socketkeeper desktop app showing a live bridge and the per-profile Activity panel">
+</p>
+
+<p align="center"><sub>Dark theme shown. <a href="docs/screenshots/socketkeeper-light.png">Light theme screenshot</a> · <a href="#download">Download</a> · <a href="#documentation">Documentation</a></sub></p>
+
 A desktop app for macOS, Windows and Linux that turns an authenticated SSH session into a named,
 revocable socket an agent can use — without the agent ever holding a password, a private key, or a
 passphrase.
@@ -32,6 +43,59 @@ a copy.
 Named, reusable secrets can be stored in the vault and injected into the SSH channel only after a
 human approves the request in the secret-approval dialog; their values never reach the agent, the
 UI, argv, logs or the registry.
+
+## Highlights
+
+- **Agent gets a door, never a key.** Passwords, private keys and passphrases stay in the encrypted
+  vault and inside the app-held `russh` session.
+- **Closing is revocation.** One action drops the bridge, closes its endpoint and kills every
+  copied command path.
+- **One transport on every desktop platform.** macOS, Windows and Linux use the app-held `russh`
+  session over a Unix domain socket or Windows named pipe; nothing is written to disk for the
+  handshake.
+- **Human-approved secret injection.** Reusable secrets are released into an open session only
+  after you approve the prompt in the app.
+- **Per-profile activity and reports.** Every command, interactive shell and secret decision is
+  logged without secret values; the Activity panel filters by profile and exports a Markdown report
+  with local date/time and detail.
+- **Vault-blind MCP server.** Exactly two tools, `list_bridges` and `run_command`; it cannot open
+  a bridge or read the vault, and it fails closed when a bridge is closed.
+- **Portable mode and VM guest relay.** `SOCKETKEEPER_DATA_DIR` keeps everything beside the app;
+  `socketkeeper-guest` relays bridges opened inside a VMware guest through a shared folder.
+
+## Download
+
+| Platform | Latest build | Assets |
+| --- | --- | --- |
+| macOS Apple Silicon | **v0.2.0** | [`Socketkeeper_0.2.0_aarch64.dmg`](https://github.com/neshack/socketkeeper/releases/download/v0.2.0/Socketkeeper_0.2.0_aarch64.dmg) · [portable ZIP](https://github.com/neshack/socketkeeper/releases/download/v0.2.0/socketkeeper-v0.2.0-macos-aarch64-portable.zip) |
+| Windows x64 | v0.1.0 | [NSIS installer, MSI and portable ZIP](https://github.com/neshack/socketkeeper/releases/tag/v0.1.0) |
+| Linux x86_64 | build from source | `npm run tauri build -- --bundles appimage` (verified on Fedora 45) |
+
+The macOS app bundles `socketkeeper`, `socketkeeper-ssh`, `socketkeeper-mcp` and
+`socketkeeper-guest` inside `Socketkeeper.app/Contents/MacOS/`. It is ad-hoc signed, not
+notarized by Apple: on first launch use right-click → **Open**, or clear the quarantine flag:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Socketkeeper.app
+```
+
+## Activity log and reports
+
+Every command the agent runs over a bridge, every interactive shell session and every secret
+approval or denial is appended to `command-log.jsonl` in the app data directory. Secret values,
+typed input and prompt text are never recorded.
+
+The Activity panel follows the selected profile (or shows **Todos** / all profiles), displays the
+profile, absolute local date/time, kind, command or decision, exit code and duration, and exports a
+chronological Markdown report through the native save dialog. The report is written atomically with
+private permissions. The log is capped at 10 MiB; rotation keeps the newest 10,000 entries, and
+profile-scoped clearing is coordinated with concurrent app and MCP writes through a shared lock.
+
+<details>
+<summary><strong>Light theme</strong></summary>
+<br>
+<img src="docs/screenshots/socketkeeper-light.png" width="100%" alt="Socketkeeper light theme">
+</details>
 
 ## Keys
 
@@ -74,9 +138,7 @@ there is no server, no account, and no escrow.
 - It does not proxy or restrict the agent's commands. The app grants transport and the held russh
   session must see the command stream to relay it and gate typed secrets; every transport appends
   a secret-free activity log (`command-log.jsonl`, shown in the Activity panel) with the command,
-  exit code and duration. Secret values and prompt text are never recorded. The Activity panel
-  filters by profile and exports a Markdown report with local date/time and detail; the log is
-  capped at 10 MiB and rotation keeps the newest 10,000 entries.
+  exit code and duration. Secret values and prompt text are never recorded.
 - It does not hide the mechanism. The endpoint path is the credential, and the interface says so.
 - SSH agent authentication is not supported by the russh transport: a profile that asks for the
   agent's key is refused on open with a clear message; use a stored key or password instead.
@@ -104,7 +166,7 @@ cargo build --release --manifest-path mcp/Cargo.toml
 {
   "mcpServers": {
     "socketkeeper": {
-      "command": "/absolute/path/to/socketkeeper/mcp/target/release/socketkeeper-mcp"
+      "command": "/Applications/Socketkeeper.app/Contents/MacOS/socketkeeper-mcp"
     }
   }
 }
@@ -131,7 +193,7 @@ instead of a local socket:
 {
   "mcpServers": {
     "socketkeeper": {
-      "command": "/absolute/path/to/socketkeeper/mcp/target/release/socketkeeper-mcp",
+      "command": "/Applications/Socketkeeper.app/Contents/MacOS/socketkeeper-mcp",
       "env": {
         "SOCKETKEEPER_DATA_DIR": "D:\\Portable\\Socketkeeper",
         "SOCKETKEEPER_RELAY_DIR": "\\\\vmware-host\\Shared Folders\\socketkeeper-relay"
@@ -178,7 +240,7 @@ production context.
 - [Runbook](docs/RUNBOOK.md) — visual step-by-step for the direct scenario and the VMware guest-relay scenario, with verification checklists and troubleshooting.
 - [Architecture and operations](docs/ARCHITECTURE-AND-OPERATIONS.md) — vault cryptography, bridge transports, MCP contract, guest-relay wire protocol, portable mode, and the platform support matrix.
 - Editable diagram source: [docs/diagrams/runbook-vm-scenarios.drawio](docs/diagrams/runbook-vm-scenarios.drawio).
-- Versiones en español: [README.es.md](README.es.md), [docs/RUNBOOK.es.md](docs/RUNBOOK.es.md),
+- Spanish versions: [README.es.md](README.es.md), [docs/RUNBOOK.es.md](docs/RUNBOOK.es.md),
   [docs/ARCHITECTURE-AND-OPERATIONS.es.md](docs/ARCHITECTURE-AND-OPERATIONS.es.md).
 
 ## Development
@@ -187,6 +249,7 @@ production context.
 npm install
 npm run tauri dev      # app with hot reload
 cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path mcp/Cargo.toml
 npm run build          # typecheck + frontend bundle
 npm run tauri build                        # .app/.dmg, .msi/NSIS .exe, or .deb/AppImage
 npm run tauri build -- --bundles appimage   # Linux AppImage only

@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Socketkeeper",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.socketkeeper.app",
   "build": {
     "frontendDist": "../dist",

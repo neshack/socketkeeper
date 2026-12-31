@@ -1,6 +1,6 @@
 [package]
 name = "socketkeeper"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 description = "Socket bridges for agents, without handing over secrets."
 authors = ["Socketkeeper"]

@@ -2,6 +2,17 @@
 
 **English:** [README.md](README.md)
 
+[![Última versión](https://img.shields.io/github/v/release/neshack/socketkeeper?style=flat-square&label=release)](https://github.com/neshack/socketkeeper/releases/latest)
+[![Licencia: MIT](https://img.shields.io/badge/license-MIT-6effc3?style=flat-square)](LICENSE)
+![Plataformas](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-7bd0ff?style=flat-square)
+![Tauri v2 + Rust](https://img.shields.io/badge/Tauri%20v2-Rust-24c8db?style=flat-square&logo=tauri&logoColor=white)
+
+<p align="center">
+  <img src="docs/screenshots/socketkeeper-dark.png" width="100%" alt="Aplicación de escritorio Socketkeeper con un puente activo y el panel de Actividad por perfil">
+</p>
+
+<p align="center"><sub>Tema oscuro. <a href="docs/screenshots/socketkeeper-light.png">Captura del tema claro</a> · <a href="#descargar">Descargar</a> · <a href="#documentación">Documentación</a></sub></p>
+
 Una aplicación de escritorio para macOS, Windows y Linux que convierte una sesión SSH autenticada en un
 socket con nombre y revocable al instante que un agente puede usar, sin que el agente tenga nunca
 una contraseña, una clave privada ni una frase de paso.
@@ -33,6 +44,61 @@ línea deja de funcionar para cualquiera que haya guardado una copia.
 Los secretos reutilizables con nombre se guardan en el vault y se inyectan en el canal SSH solo
 después de que una persona apruebe la solicitud en el diálogo de aprobación; sus valores nunca
 llegan al agente, a la interfaz, a argv, a los registros ni al registro de puentes.
+
+## Puntos clave
+
+- **El agente recibe una puerta, nunca una llave.** Las contraseñas, las claves privadas y las
+  frases de paso permanecen en el vault cifrado y dentro de la sesión `russh` mantenida por la app.
+- **Cerrar es revocar.** Una acción tira el puente, cierra su endpoint e invalida cualquier copia
+  del comando.
+- **Un mismo transporte en todas las plataformas.** macOS, Windows y Linux usan la sesión `russh`
+  mantenida por la app sobre un socket de dominio Unix o una named pipe de Windows; el handshake no
+  escribe nada en disco.
+- **Inyección de secretos con aprobación humana.** Los secretos reutilizables solo se liberan en una
+  sesión abierta después de que apruebas la solicitud en la app.
+- **Actividad por perfil y reportes.** Cada comando, sesión interactiva y decisión de secreto queda
+  registrada sin valores secretos; el panel de Actividad filtra por perfil y exporta un reporte
+  Markdown con fecha/hora local y detalle.
+- **Servidor MCP ciego al vault.** Exactamente dos herramientas, `list_bridges` y `run_command`;
+  no puede abrir un puente ni leer el vault, y falla cerrado cuando un puente se cierra.
+- **Modo portable y relé de invitado.** `SOCKETKEEPER_DATA_DIR` mantiene todo junto a la app;
+  `socketkeeper-guest` retransmite puentes abiertos dentro de una VM VMware a través de una carpeta
+  compartida.
+
+## Descargar
+
+| Plataforma | Última compilación | Assets |
+| --- | --- | --- |
+| macOS Apple Silicon | **v0.2.0** | [`Socketkeeper_0.2.0_aarch64.dmg`](https://github.com/neshack/socketkeeper/releases/download/v0.2.0/Socketkeeper_0.2.0_aarch64.dmg) · [ZIP portable](https://github.com/neshack/socketkeeper/releases/download/v0.2.0/socketkeeper-v0.2.0-macos-aarch64-portable.zip) |
+| Windows x64 | v0.1.0 | [Instalador NSIS, MSI y ZIP portable](https://github.com/neshack/socketkeeper/releases/tag/v0.1.0) |
+| Linux x86_64 | compilar desde código | `npm run tauri build -- --bundles appimage` (verificado en Fedora 45) |
+
+La app de macOS incluye `socketkeeper`, `socketkeeper-ssh`, `socketkeeper-mcp` y
+`socketkeeper-guest` dentro de `Socketkeeper.app/Contents/MacOS/`. Está firmada ad-hoc, no
+notarizada por Apple: en el primer arranque usa clic derecho → **Abrir**, o limpia la cuarentena:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Socketkeeper.app
+```
+
+## Registro de actividad y reportes
+
+Cada comando que el agente ejecuta sobre un puente, cada sesión de shell interactiva y cada
+aprobación o denegación de secreto se añade a `command-log.jsonl` en el directorio de datos de la
+app. Los valores de los secretos, el texto escrito y el de las peticiones nunca se registran.
+
+El panel de Actividad sigue al perfil seleccionado (o muestra **Todos** los perfiles), muestra el
+perfil, fecha y hora local absolutas, tipo, comando o decisión, código de salida y duración, y
+exporta un reporte Markdown cronológico con el diálogo nativo de guardado. El reporte se escribe de
+forma atómica con permisos privados. El log está acotado a 10 MiB; la rotación conserva las últimas
+10 000 entradas, y la limpieza por perfil se coordina con las escrituras concurrentes de la app y
+del MCP mediante un lock compartido.
+
+<details>
+<summary><strong>Tema claro</strong></summary>
+<br>
+<img src="docs/screenshots/socketkeeper-light.png" width="100%" alt="Tema claro de Socketkeeper">
+</details>
 
 ## Claves
 
@@ -107,7 +173,7 @@ cargo build --release --manifest-path mcp/Cargo.toml
 {
   "mcpServers": {
     "socketkeeper": {
-      "command": "/absolute/path/to/socketkeeper/mcp/target/release/socketkeeper-mcp"
+      "command": "/Applications/Socketkeeper.app/Contents/MacOS/socketkeeper-mcp"
     }
   }
 }
@@ -135,7 +201,7 @@ través de la carpeta compartida en lugar de un socket local:
 {
   "mcpServers": {
     "socketkeeper": {
-      "command": "/absolute/path/to/socketkeeper/mcp/target/release/socketkeeper-mcp",
+      "command": "/Applications/Socketkeeper.app/Contents/MacOS/socketkeeper-mcp",
       "env": {
         "SOCKETKEEPER_DATA_DIR": "D:\\Portable\\Socketkeeper",
         "SOCKETKEEPER_RELAY_DIR": "\\\\vmware-host\\Shared Folders\\socketkeeper-relay"
@@ -186,6 +252,8 @@ producción.
   transportes de puente, contrato MCP, protocolo de red del relé de invitado, modo portable y
   matriz de soporte de plataformas.
 - Fuente editable del diagrama: [docs/diagrams/runbook-vm-scenarios.drawio](docs/diagrams/runbook-vm-scenarios.drawio).
+- Versiones en inglés: [README.md](README.md), [docs/RUNBOOK.md](docs/RUNBOOK.md),
+  [docs/ARCHITECTURE-AND-OPERATIONS.md](docs/ARCHITECTURE-AND-OPERATIONS.md).
 
 ## Desarrollo
 
@@ -193,6 +261,7 @@ producción.
 npm install
 npm run tauri dev      # app with hot reload
 cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path mcp/Cargo.toml
 npm run build          # typecheck + frontend bundle
 npm run tauri build                        # .app/.dmg, .msi/.exe NSIS o .deb/AppImage
 npm run tauri build -- --bundles appimage   # solo AppImage de Linux

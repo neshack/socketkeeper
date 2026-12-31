@@ -4319,7 +4319,7 @@ dependencies = [
 
 [[package]]
 name = "socketkeeper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
