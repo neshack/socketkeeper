@@ -457,6 +457,19 @@ pub async fn connect(
     user: &str,
     auth: Auth<'_>,
 ) -> Result<SessionHandle, AppError> {
+    connect_with_known_hosts(host, port, user, auth, known_hosts_path()).await
+}
+
+/// The same connect path with an explicit `known_hosts` file. Tests point it
+/// at a scratch file so they never read or learn keys in the real
+/// `~/.ssh/known_hosts`.
+async fn connect_with_known_hosts(
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: Auth<'_>,
+    known_hosts_path: Option<PathBuf>,
+) -> Result<SessionHandle, AppError> {
     let (key, password) = match auth {
         Auth::Agent => return Err(bridge_error(AGENT_UNSUPPORTED)),
         Auth::Password(password) => (None, Some(password)),
@@ -471,7 +484,7 @@ pub async fn connect(
     let handler = KnownHostsHandler {
         host: host.to_string(),
         port,
-        known_hosts_path: known_hosts_path(),
+        known_hosts_path,
         reason: Arc::clone(&reason),
     };
     let config = Arc::new(client::Config {
@@ -2000,6 +2013,7 @@ async fn run_shell<R, W>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::server::Server as _;
 
     const ALGO: &str = "ssh-ed25519";
     const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIExample";
@@ -2810,6 +2824,304 @@ mod tests {
             .await
             .expect("approved");
         assert_eq!(secret.as_str(), "s3cret");
+    }
+
+    // -----------------------------------------------------------------------
+    // Loopback end-to-end: a real russh server on 127.0.0.1
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct LoopbackServer {
+        received: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl russh::server::Server for LoopbackServer {
+        type Handler = LoopbackHandler;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> LoopbackHandler {
+            LoopbackHandler {
+                received: Arc::clone(&self.received),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct LoopbackHandler {
+        received: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl russh::server::Handler for LoopbackHandler {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            user: &str,
+            password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            if user == "deploy" && password == "stored-password" {
+                Ok(russh::server::Auth::Accept)
+            } else {
+                Ok(russh::server::Auth::reject())
+            }
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn pty_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _term: &str,
+            _col_width: u32,
+            _row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            _modes: &[(russh::Pty, u32)],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            match data {
+                b"echo hi" => {
+                    session.data(channel, &b"hi\n"[..])?;
+                    session.exit_status_request(channel, 0)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+                b"sudo id" => {
+                    session.data(channel, &b"[sudo] password for deploy: "[..])?;
+                }
+                _ => {
+                    session.exit_status_request(channel, 127)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+            }
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.received
+                .lock()
+                .expect("received lock")
+                .extend_from_slice(data);
+            session.data(channel, &b"uid=0(root)\n"[..])?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            Ok(())
+        }
+    }
+
+    fn loopback_host_key() -> russh::keys::PrivateKey {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("id_ed25519");
+        let pem = std::fs::read_to_string(path).expect("read fixture key");
+        russh::keys::decode_secret_key(&pem, None).expect("decode fixture key")
+    }
+
+    async fn start_loopback_server() -> (u16, Arc<Mutex<Vec<u8>>>) {
+        let config = Arc::new(russh::server::Config {
+            keys: vec![loopback_host_key()],
+            auth_rejection_time: Duration::from_millis(10),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            ..Default::default()
+        });
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut server = LoopbackServer {
+            received: Arc::clone(&received),
+        };
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback server");
+        let port = listener.local_addr().expect("local addr").port();
+        tokio::spawn(async move {
+            let _ = server.run_on_socket(config, &listener).await;
+        });
+        (port, received)
+    }
+
+    async fn loopback_session(port: u16) -> SessionHandle {
+        let home = tempfile::tempdir().expect("known_hosts dir");
+        let known_hosts = home.path().join("known_hosts");
+        // Keep the temp dir alive for the whole connection: the handler
+        // reads and learns into this file.
+        let session = connect_with_known_hosts(
+            "127.0.0.1",
+            port,
+            "deploy",
+            Auth::Password("stored-password"),
+            Some(known_hosts.clone()),
+        )
+        .await
+        .expect("authenticate against the loopback server");
+        assert!(
+            std::fs::read_to_string(&known_hosts)
+                .expect("host key learned")
+                .contains("ssh-ed25519")
+        );
+        std::mem::forget(home);
+        session
+    }
+
+    fn loopback_endpoint() -> (String, Option<tempfile::TempDir>) {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().expect("endpoint dir");
+            let path = dir.path().join("abc123.sock");
+            (path.display().to_string(), Some(dir))
+        }
+        #[cfg(windows)]
+        {
+            (endpoint_for("abc123"), None)
+        }
+    }
+
+    fn loopback_audit() -> AuditContext {
+        AuditContext::new(
+            "profile-1".to_string(),
+            "loopback".to_string(),
+            Arc::new(crate::command_log::NoOpCommandAudit),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_app_held_session_serves_exec_over_its_endpoint_and_closing_revokes_it() {
+        use crate::bridge_ipc::parse_exit;
+
+        let (port, _received) = start_loopback_server().await;
+        let session = loopback_session(port).await;
+        let (endpoint, _dir) = loopback_endpoint();
+        let (secrets, _pending, _) = test_channel("profile-1", None);
+        let mut server = start(session, endpoint.clone(), secrets, loopback_audit())
+            .await
+            .expect("start the bridge endpoint");
+        ping(&endpoint).await.expect("endpoint answers ping");
+
+        let name = socket_name(&endpoint).expect("endpoint name");
+        let stream = Stream::connect(name).await.expect("connect endpoint");
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut request = Request::exec("echo hi");
+        request.pty = true;
+        let payload = request_payload(&request).expect("request payload");
+        write_frame_async(&mut writer, KIND_REQUEST, &payload)
+            .await
+            .expect("send request");
+
+        let mut stdout = Vec::new();
+        let exit_code = loop {
+            let frame = read_frame_async(&mut reader)
+                .await
+                .expect("read frame")
+                .expect("a frame");
+            match frame.kind {
+                KIND_STDOUT => stdout.extend_from_slice(&frame.payload),
+                KIND_EXIT => break parse_exit(&frame.payload).expect("exit payload").code,
+                other => panic!("unexpected frame kind {other}"),
+            }
+        };
+        assert_eq!(stdout, b"hi\n");
+        assert_eq!(exit_code, 0);
+
+        server.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server.wait_finish()).await;
+        server.abort();
+        assert!(
+            ping(&endpoint).await.is_err(),
+            "a closed bridge must not answer"
+        );
+        #[cfg(unix)]
+        assert!(
+            !std::path::Path::new(&endpoint).exists(),
+            "the socket file is removed when the bridge closes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sudo_prompt_waits_for_approval_and_the_secret_never_reaches_the_agent() {
+        use crate::bridge_ipc::parse_exit;
+
+        let (port, received) = start_loopback_server().await;
+        let session = loopback_session(port).await;
+        let (endpoint, _dir) = loopback_endpoint();
+        let recorder = Arc::new(RecordingRequests::default());
+        let (secrets, pending, _) = test_channel("profile-1", Some(Arc::clone(&recorder)));
+        let server = start(session, endpoint.clone(), secrets, loopback_audit())
+            .await
+            .expect("start the bridge endpoint");
+
+        let name = socket_name(&endpoint).expect("endpoint name");
+        let stream = Stream::connect(name).await.expect("connect endpoint");
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut request = Request::exec("sudo id");
+        request.pty = true;
+        let payload = request_payload(&request).expect("request payload");
+        write_frame_async(&mut writer, KIND_REQUEST, &payload)
+            .await
+            .expect("send request");
+
+        // The prompt is withheld; the human gets one request to answer.
+        let mut payload = None;
+        for _ in 0..500 {
+            let seen = recorder.seen.lock().expect("recorder lock").clone();
+            if let Some(first) = seen.first() {
+                payload = Some(first.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let payload = payload.expect("secret request raised");
+        assert!(payload.prompt.contains("password"), "{}", payload.prompt);
+        resolve_secret(&pending, &payload.id, |_| {
+            Ok(Some(Zeroizing::new("sudo-secret".to_string())))
+        })
+        .expect("approve the request");
+
+        let mut stdout = Vec::new();
+        let exit_code = loop {
+            let frame = read_frame_async(&mut reader)
+                .await
+                .expect("read frame")
+                .expect("a frame");
+            match frame.kind {
+                KIND_STDOUT => stdout.extend_from_slice(&frame.payload),
+                KIND_EXIT => break parse_exit(&frame.payload).expect("exit payload").code,
+                other => panic!("unexpected frame kind {other}"),
+            }
+        };
+        let text = String::from_utf8_lossy(&stdout);
+        assert_eq!(text, "uid=0(root)\n");
+        assert!(!text.contains("password"), "{text}");
+        assert!(!text.contains("sudo-secret"), "{text}");
+        assert_eq!(exit_code, 0);
+        assert_eq!(
+            received.lock().expect("received lock").as_slice(),
+            b"sudo-secret\n",
+            "the approved secret is typed into the SSH channel, not sent to the agent"
+        );
+        drop(server);
     }
 
     #[tokio::test]
