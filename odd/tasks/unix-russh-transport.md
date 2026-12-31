@@ -75,8 +75,8 @@ authored delta well over the ~400-line heuristic). Test runners:
   + 19 guest + 19 ssh + 3 integration tests green on macOS; MCP 43 green;
   `npm run build` and `npm run lint` clean.
 - T3 (S9): update docs and feature log; record commit identities. Route:
-  inline. Status: done in the docs commit that carries this file (PRODUCT,
-  AGENTS, README EN/ES, ARCHITECTURE-AND-OPERATIONS EN/ES, RUNBOOK EN/ES).
+  inline. Status: done — commit 5ad6728 (PRODUCT, AGENTS, README EN/ES,
+  ARCHITECTURE-AND-OPERATIONS EN/ES, RUNBOOK EN/ES).
 - T4 (live): user opens a real bridge on macOS and runs a command through the
   MCP. Status: pending (needs the user's vault password; also copy
   `socketkeeper-ssh` into `Socketkeeper.app/Contents/MacOS/`).
@@ -117,3 +117,21 @@ authored delta well over the ~400-line heuristic). Test runners:
 - L5 (2026-12-31): next step — T4 live validation: unlock the vault in the
   mac app, open a real bridge, run a command via the MCP, and confirm a sudo
   prompt on the remote asks for approval in the app.
+- L6 (2026-12-31): review outcome and release build. `gentle-ai review
+  assess` on the branch (f92b57a..5ad6728) returned `risk: high` ("code that
+  starts other processes in src-tauri/src/russh_bridge.rs"), review_due true.
+  The user chose "Revisar este cambio"; `review start` failed in preflight
+  with `lens_context_budget_exceeded` (2 788 changed lines, 21 files; no
+  review authority created, `mutation_outcome: not_started`). The user then
+  chose "Dejarlo así": no native review record for this branch; review mode
+  stays enabled. An independent verifier subagent could not be launched
+  (runtime denied subagent permission), so closure rests on the inline
+  suites above. Release verification: `npm run tauri build` succeeded
+  (Socketkeeper.app 15.54 MiB, Socketkeeper_0.1.0_aarch64.dmg 5.91 MiB);
+  `cargo build --release --bin socketkeeper-ssh` succeeded and the binary
+  was copied into the bundle's Contents/MacOS; smoke checks: missing
+  endpoint exits 2 with "could not connect", invalid endpoint prints the
+  Unix usage and exits 1.
+- L7 (2026-12-31): status — T1-T3 done; T4 live validation pending (unlock
+  the vault in the mac app, open a real bridge, run a command through the
+  MCP; sudo prompts now ask for approval in the app).
