@@ -16,18 +16,18 @@ flowchart TB
             VAULT["vault.rs + crypto.rs<br/>Argon2id + XChaCha20-Poly1305<br/>envelope encryption"]
             KEYS["keys.rs<br/>PPK v2/v3 + OpenSSH import"]
             BRIDGE["bridge.rs<br/>bridge lifecycle + registry<br/>publishing"]
-            RUSSH["russh_bridge.rs + bridge_ipc.rs<br/>Windows named-pipe transport"]
+            RUSSH["russh_bridge.rs + bridge_ipc.rs<br/>app-held russh transport + framed IPC"]
             LOG["command_log.rs<br/>activity log"]
         end
         UI <-->|"Tauri IPC<br/>(camelCase → snake_case)"| CMD
     end
     MCP["socketkeeper-mcp (mcp/)<br/>stdio MCP: list_bridges + run_command<br/>reads bridges.json, never opens a bridge"]
     GUEST["socketkeeper-guest (guest only)<br/>publishes relay registry to shared folder"]
-    SSHCLI["socketkeeper-ssh<br/>client for russh named-pipe bridges"]
+    SSHCLI["socketkeeper-ssh<br/>client for russh bridge endpoints"]
     SRV["Remote SSH server"]
     CMD --> VAULT & KEYS & BRIDGE
     BRIDGE --> RUSSH
-    BRIDGE -->|"unix mux / russh endpoint"| SRV
+    BRIDGE -->|"russh session"| SRV
     MCP -->|"reads bridges.json"| BRIDGE
     MCP -->|"run_command via endpoint"| BRIDGE
     MCP -->|"guest-relay: requests/results"| GUEST
@@ -49,11 +49,10 @@ reason in the feature log (`odd/tasks/`) first.
 2. **The MCP cannot grant access.** `mcp/src/main.rs` exposes exactly two tools: `list_bridges`
    and `run_command`. It never opens a bridge and never reads the vault. It reads
    `bridges.json`, a non-secret registry the app republishes on every open and close.
-3. **Closing is revocation.** Closing a bridge kills the master process and deletes its socket /
-   named pipe, so a copied command stops working.
-4. **Secrets exist on disk only for the handshake.** The identity file and the askpass helper live
-   in a `0700` directory, are `0600`, and are deleted as soon as the master is up. (The askpass
-   helper itself is written `0700` because `ssh` must `exec()` it; the identity file stays `0600`.)
+3. **Closing is revocation.** Closing a bridge disconnects the app-held russh session, closes its
+   endpoint and removes the Unix socket file or named pipe, so a copied command stops working.
+4. **Secrets never touch disk.** Every platform uses the app-held russh transport: keys and
+   passwords stay in memory, and no identity files or askpass helpers are written.
 5. **A crash must not leave secrets behind.** `BridgeManager::purge_stale()` wipes the bridge root
    at startup. Keep that behavior — the guest watcher depends on it to fail closed.
 6. **Errors never interpolate secrets.** `src-tauri/src/error.rs` is written for that. A variant
@@ -73,12 +72,12 @@ chrome, never a focus ring, never a decorative accent.
 | `src-tauri/src/crypto.rs` | Argon2id key derivation, XChaCha20-Poly1305 seal/open, AAD binding |
 | `src-tauri/src/vault.rs` | Vault file, session mutex, store, atomic private writes |
 | `src-tauri/src/keys.rs` | PPK v2/v3 and OpenSSH import, conversion, fingerprint |
-| `src-tauri/src/bridge.rs` | Bridge lifecycle, registry publishing, workdir hygiene |
-| `src-tauri/src/russh_bridge.rs`, `bridge_ipc.rs` | Windows app-held russh transport behind a named pipe |
+| `src-tauri/src/bridge.rs` | Bridge lifecycle, endpoint naming (named pipe / Unix socket), registry publishing, workdir hygiene |
+| `src-tauri/src/russh_bridge.rs`, `bridge_ipc.rs` | App-held russh transport and framed IPC on every platform |
 | `src-tauri/src/command_log.rs` | Activity/command log backing the Activity panel |
 | `src-tauri/src/commands.rs` | The IPC surface — the only place the frontend can reach |
 | `src-tauri/src/model.rs` | Stored types and IPC-facing summaries (`hasPassword` only, never the value) |
-| `src-tauri/src/bin/socketkeeper-ssh.rs` | Client binary for `russh` named-pipe bridges |
+| `src-tauri/src/bin/socketkeeper-ssh.rs` | Client binary for `russh` bridge endpoints (pipe or Unix socket) |
 | `src-tauri/src/bin/socketkeeper-guest.rs` | Guest relay watcher binary |
 | `mcp/src/main.rs` | Stdio MCP server: JSON-RPC, two tools, no vault access |
 | `portable/Socketkeeper/` | Assembled portable bundle (build output, **not** committed to Git) |
@@ -122,26 +121,33 @@ The registry entry (`bridges.json`) records which transport serves it:
 
 | `transport` | Platform / scenario | Endpoint | Client |
 |---|---|---|---|
-| _(absent / unix mux)_ | macOS (and unix builds) | OpenSSH ControlMaster unix socket under the system temp dir (16-char id; macOS rejects AF_UNIX paths ≥ 104 bytes) | System `ssh -S <socket>` |
 | `russh` | Windows direct | App-held russh session behind `\\.\pipe\socketkeeper-<id>` | `socketkeeper-ssh --endpoint …` |
+| `russh` | macOS and Linux direct | App-held russh session behind `<short-socket-root>/<short-id>.sock` (private `0700` directory under the system temp dir; macOS rejects AF_UNIX paths ≥ 104 bytes) | `socketkeeper-ssh --endpoint …` |
 | `guest-relay` | Windows guest in VMware, agent on host | Shared-folder relay (see §6) | Host MCP ↔ guest watcher ↔ guest `socketkeeper-ssh` |
 
-Why `russh` on Windows: native Win32 OpenSSH cannot multiplex (`getsockname failed: Not a
-socket`), and MSYS2/Git-for-Windows OpenSSH mux sessions cannot pass file descriptors
-(`mm_receive_fd: no message header`) — a ControlMaster looks healthy (`-O check` passes) but every
-slave session dies. The app-held russh transport avoids fd passing entirely. Separately,
-`SOCKETKEEPER_CLIENT` overrides the `socketkeeper-ssh` client used by the MCP and the Windows
-bridge; the copyable agent command invokes that client with `--endpoint`. `SOCKETKEEPER_SSH`
-overrides the Unix `ssh` binary used by the ControlMaster path and the MCP.
+An old registry entry without `transport` is still read by the MCP as the retired OpenSSH mux
+path; this build writes `russh` for every bridge it opens.
+
+Why `russh` on every platform: on Windows, native Win32 OpenSSH cannot multiplex
+(`getsockname failed: Not a socket`), and MSYS2/Git-for-Windows OpenSSH mux sessions cannot pass
+file descriptors (`mm_receive_fd: no message header`) — a ControlMaster looks healthy (`-O check`
+passes) but every slave session dies; the app-held russh transport avoids fd passing entirely.
+On Unix the same transport replaces the ControlMaster so the held session can see the command
+stream (PTY requested, output inspected by the secret gate, audit recorded) and so keys and
+passwords stay in memory instead of a handshake file. `SOCKETKEEPER_CLIENT` overrides the
+`socketkeeper-ssh` client used by the MCP and the app; the copyable agent command invokes that
+client with `--endpoint` and is PowerShell-quoted on Windows and POSIX-quoted on Unix.
+`SOCKETKEEPER_SSH` overrides the Unix `ssh` binary the MCP uses for legacy mux entries.
 
 Bridge lifecycle:
 
-1. **Open** — authenticate once (key file materialized only for the handshake, or askpass helper
-   for password auth), become the session master, delete handshake secrets, publish registry.
-2. **Inspect** — the UI shows label/host/port/user/transport and the copyable agent command;
-   the L15 session probe keeps the unix mux path honest about fd-passing failures.
-3. **Close / lock / crash** — kill the master, delete the endpoint, republish the registry
-   without the bridge. `purge_stale()` wipes the bridge root at every startup.
+1. **Open** — authenticate once in-process from the vault (stored key or password; nothing written
+   to disk), bind the per-bridge endpoint (named pipe or Unix domain socket), prove readiness with
+   a ping, publish the registry.
+2. **Inspect** — the UI shows label/host/port/user/transport and the copyable agent command.
+3. **Close / lock / crash** — disconnect the russh session, close the listener (the Unix socket
+   file is removed), republish the registry without the bridge. `purge_stale()` wipes the bridge
+   root and socket root at every startup.
 
 ## 5. The MCP server (direct scenario)
 
@@ -225,7 +231,7 @@ only `npm run tauri build -- --no-bundle` produces a production-context app bina
 | `npm run tauri dev` | App with hot reload |
 | `npm run dev` + `http://localhost:5173/?mock=1` | UI-only iteration without Rust (`?mock=absent|locked|empty|stale`, `&theme=dark\|light`) |
 | `npm run build` | `tsc -b` + vite build |
-| `cargo test --manifest-path src-tauri/Cargo.toml` | App suite (unix transport tests gated off on Windows) |
+| `cargo test --manifest-path src-tauri/Cargo.toml` | App suite (all platforms; loopback russh server tests) |
 | `cargo test --manifest-path mcp/Cargo.toml` | MCP suite |
 | `npm run tauri build` | Installers (`.app`/`.dmg`, Windows `.msi`/NSIS `.exe`, Linux `.deb`/AppImage) |
 | `npm run tauri build -- --bundles appimage` | Linux AppImage only |
@@ -237,7 +243,8 @@ test-first when a deterministic test exists and the expected outcome is clear.
 
 Traps already paid for (full list in `AGENTS.md`): `rename_all_fields` on IPC enums (variant
 fields are not renamed by `rename_all`); the three-state stored password; the 104-byte macOS
-socket-path limit; executable askpass helper; Windows MSYS fd-passing limits; Windows paths
+socket-path limit; interprocess `GenericFilePath` on Unix; loopback `known_hosts` isolation;
+Windows MSYS fd-passing limits (historical); Windows paths
 inside JSON fixtures need escaping; `ssh-key` algorithm features are opt-in; never call a
 mutex-method while holding its guard (deadlocks); `key` is a reserved React prop; Tauri maps
 camelCase JS args to snake_case Rust params; plain `cargo build --release` embeds the dev
@@ -247,9 +254,9 @@ context; a stale `.dmg` breaks bundling (`hdiutil: convert failed`).
 
 | Platform | App + vault | Bridge transport | Status |
 |---|---|---|---|
-| macOS | ✅ | OpenSSH ControlMaster (unix socket) | Built and verified |
+| macOS | ✅ | App-held `russh` over a Unix domain socket via `socketkeeper-ssh` | Built and verified |
 | Windows x64 | ✅ | App-held `russh` named pipe via `socketkeeper-ssh`; guest relay for VM guests | Built and verified |
-| Linux x86_64 | ✅ | OpenSSH ControlMaster (unix socket) | AppImage built and smoke-tested on Fedora 45; not yet published as a release asset |
+| Linux x86_64 | ✅ | App-held `russh` over a Unix domain socket via `socketkeeper-ssh` | AppImage built and smoke-tested on Fedora 45; not yet published as a release asset |
 | Windows guest (VMware) | ✅ portable, no install | `russh` in guest + `guest-relay` to host | Code, suites and live VM E2E verified (feature log L10) |
 
 Deferred / refused: local port forwarding for web-app exploration (deferred, not designed);

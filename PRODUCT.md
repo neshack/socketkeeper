@@ -20,7 +20,7 @@ Socketkeeper turns one authenticated SSH session into a narrow, explicitly named
 
 ## Positioning
 
-The credential never leaves the human's side. The app holds the vault, establishes an OpenSSH ControlMaster on Unix (or an app-held russh session behind a named pipe on Windows), and exports only a socket path or pipe endpoint. Revocation is destroying the socket, not rotating a secret. Neighbouring approaches either hand a secret to the agent (shared key files, dotenv) or route every command through a proxy that must be trusted for every action.
+The credential never leaves the human's side. The app holds the vault, establishes an app-held russh session on every platform (a named pipe on Windows, a Unix domain socket on macOS and Linux), and exports only an endpoint path. Revocation is closing the endpoint, not rotating a secret. Neighbouring approaches either hand a secret to the agent (shared key files, dotenv) or route every command through a proxy that must be trusted for every action.
 
 ## Operating Context
 
@@ -33,7 +33,7 @@ Confirmed:
 - Import `.ppk` (PuTTY v2 and v3, encrypted or not) and OpenSSH keys; convert to OpenSSH without external binaries. Classic PEM/PKCS#1 is refused with an explicit message.
 - Encrypted local vault for profiles, keys, passwords, and named reusable secrets; unlock with a master password or offline recovery key.
 - Profiles carry host, port, user, auth method, and key reference.
-- Bridges have explicit lifecycle: open, inspect, close. Unix uses OpenSSH ControlMaster sockets; Windows uses an app-held russh session behind a named pipe with human-approved secret injection.
+- Bridges have explicit lifecycle: open, inspect, close. Every desktop platform uses an app-held russh session with human-approved secret injection, exposed through a named pipe on Windows or a Unix domain socket on macOS and Linux.
 - The agent receives a copyable, self-contained command and never receives a secret.
 - A secret-free command activity log shows executions and approval decisions.
 - A stdio MCP server lets an agent list and use the bridges already open, without ever reading the vault or opening a bridge of its own.
@@ -43,7 +43,7 @@ Deferred, not designed: local port forwarding for exploring a web app through an
 
 Constraints:
 
-- macOS, Windows x64, and Linux x86_64 are supported (AppImage on Linux). On Unix the bridge transport depends on the system `ssh` (OpenSSH ControlMaster); on Windows the app holds a russh session in-process and exposes it through a named pipe served by `socketkeeper-ssh`. The app does not reimplement SSH on Unix.
+- macOS, Windows x64, and Linux x86_64 are supported (AppImage on Linux). The app holds a russh session in-process on every platform and exposes it through a local endpoint served by `socketkeeper-ssh` (a named pipe on Windows, a Unix domain socket on macOS and Linux). SSH agent authentication is not supported by this transport; profiles that ask for it are refused on open.
 - The app does not proxy or restrict agent commands. It grants transport, records a secret-free command activity log, and gates typed secrets behind human approval in the app.
 
 Open decisions:

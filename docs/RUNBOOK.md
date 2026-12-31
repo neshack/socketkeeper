@@ -40,10 +40,10 @@ flowchart TD
 |---|---|---|
 | Socketkeeper app built or installed | ✅ host | ✅ host **and** guest (portable copy, no install in the guest) |
 | `socketkeeper-mcp` binary | ✅ host | ✅ host |
-| `socketkeeper-ssh` client | Windows direct: bundled beside the app | ✅ guest (the watcher drives it) |
+| `socketkeeper-ssh` client | Built for the host and placed beside the app (macOS: `Socketkeeper.app/Contents/MacOS/`) | ✅ guest (the watcher drives it) |
 | `socketkeeper-guest` watcher | — | ✅ guest only |
 | VMware Tools + HGFS shared folder mounted both ways | — | ✅ |
-| Unix OpenSSH with ControlMaster | Direct on macOS/Linux (system `ssh`) | Not needed on the host (relay uses the shared folder) |
+| System OpenSSH with ControlMaster | Not needed: bridges use the app-held `russh` transport | Not needed on the host (relay uses the shared folder) |
 | Network route guest → SSH server (e.g. guest VPN) | — | ✅ the guest must reach the server |
 
 ### The four portable binaries
@@ -62,7 +62,7 @@ Copy these four files into `portable/Socketkeeper/`:
 | File | Built by | Role |
 |---|---|---|
 | `socketkeeper.exe` | Tauri CLI | The desktop app (vault + bridge master) |
-| `socketkeeper-ssh.exe` | `cargo build --bin socketkeeper-ssh` | Client that speaks to a Windows `russh` named-pipe bridge |
+| `socketkeeper-ssh.exe` | `cargo build --bin socketkeeper-ssh` | Client that speaks to a `russh` bridge endpoint (the same binary is built for macOS/Linux hosts and placed beside the app) |
 | `socketkeeper-guest.exe` | `cargo build --bin socketkeeper-guest` | Guest watcher that publishes the relay registry |
 | `socketkeeper-mcp.exe` | MCP crate | Stdio MCP server the agent talks to |
 
@@ -129,10 +129,11 @@ flowchart LR
 ### A3. Open the bridge
 
 1. In the app, open the bridge for the profile.
-2. The app authenticates **once**, as you, and becomes the SSH session master:
-   - macOS/Linux builds: OpenSSH ControlMaster behind a unix socket.
-   - Windows builds: the app-held `russh` transport behind the named pipe
+2. The app authenticates **once**, as you, and holds the SSH session:
+   - Windows: the app-held `russh` transport behind the named pipe
      `\\.\pipe\socketkeeper-<id>`, reached through `socketkeeper-ssh`.
+   - macOS/Linux: the same app-held `russh` transport behind a Unix domain socket
+     (`<temp>/socketkeeper/<id>.sock`), reached through `socketkeeper-ssh`.
 3. The app republishes `bridges.json` (profile id, label, host, port, user, `socketPath`,
    optional `transport`, opened-at). It contains **no secrets**.
 4. Copy the agent command shown by the app, or let the MCP server use the registry directly.
@@ -157,8 +158,8 @@ Optional environment overrides:
 |---|---|
 | `SOCKETKEEPER_REGISTRY` | Read a different `bridges.json` (wins over everything) |
 | `SOCKETKEEPER_DATA_DIR` | Portable mode: registry at `<dir>/bridges.json` (unset/blank = platform default) |
-| `SOCKETKEEPER_SSH` | Use a different Unix `ssh` binary (mux path / MCP) |
-| `SOCKETKEEPER_CLIENT` | Use a different Windows `socketkeeper-ssh` client |
+| `SOCKETKEEPER_SSH` | Use a different Unix `ssh` binary (legacy mux entries only) |
+| `SOCKETKEEPER_CLIENT` | Use a different `socketkeeper-ssh` client |
 | `SOCKETKEEPER_RELAY_DIR` | Enable the guest relay (scenario B) |
 
 ### A5. Verify (expected results)
@@ -389,8 +390,8 @@ file cannot resurrect access: the master is gone and the endpoint is deleted.
 | `SOCKETKEEPER_REGISTRY` | App + MCP | Wins over `SOCKETKEEPER_DATA_DIR` |
 | `SOCKETKEEPER_DATA_DIR` | App + MCP | Portable data dir; unset/empty/whitespace keeps the platform default |
 | `SOCKETKEEPER_RELAY_DIR` | Host MCP | Enables the `guest-relay` transport merge |
-| `SOCKETKEEPER_SSH` | App / MCP (mux path) | Overrides the Unix OpenSSH client |
-| `SOCKETKEEPER_CLIENT` | App / MCP (Windows russh path) | Overrides `socketkeeper-ssh` |
+| `SOCKETKEEPER_SSH` | MCP (legacy mux entries) | Overrides the Unix OpenSSH client |
+| `SOCKETKEEPER_CLIENT` | App / MCP (russh path) | Overrides `socketkeeper-ssh` |
 
 Relay protocol constants: registry heartbeat ≤ 2 s, host freshness window 10 s, watcher poll
 default 250 ms, output capture bound 100 000 bytes, requests carry an expiry (`expiresAtMs`)
@@ -409,6 +410,8 @@ and a session id; foreign, expired, and duplicate requests are rejected.
 | Watcher keeps publishing 0 bridges | Guest registry disappeared (`purge_stale()` at guest app start) | This is fail-closed by design: reopen the bridge in the guest app; the watcher picks it up within one heartbeat |
 | Portable app opens `ERR_CONNECTION_REFUSED` / `localhost:5173` | App binary built with plain `cargo build --release` | Rebuild with `npm run tauri build -- --no-bundle` and recopy `socketkeeper.exe` |
 | Windows: `getsockname failed: Not a socket` | Native Win32 OpenSSH cannot multiplex | Windows builds use the app-held `russh` transport behind a named pipe; a mux path is no longer used in production |
+| Agent command fails with `socketkeeper-ssh` not found | The client binary is not beside the app or the MCP | Build it (`cargo build --release --manifest-path src-tauri/Cargo.toml --bin socketkeeper-ssh`), copy it beside the app (macOS: `Socketkeeper.app/Contents/MacOS/`) or the MCP, or set `SOCKETKEEPER_CLIENT` |
+| Open fails with `agent authentication is not supported on this transport` | The profile uses SSH agent auth | Use a stored key or password profile; the russh transport does not support agent auth |
 | `socketkeeper-ssh --help` errors | The client has no `--help` flag | Expected: it prints usage to stderr. Use `--endpoint <endpoint> --ping` to probe a bridge |
 | Shared folder works one way only | HGFS mount not enabled both ways in VMware settings | Enable the share read/write in both VM settings and guest VMware Tools |
 | Leftover `req-*.json` after a timeout | MCP timed out before the watcher answered | Harmless but noisy: the watcher purges leftovers on start and rejects expired/duplicate ids; delete stale files manually if needed |

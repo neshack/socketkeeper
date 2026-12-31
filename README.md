@@ -12,21 +12,22 @@ Most ways of giving an agent access to a server hand over a secret: a key file i
 password in `.env`, a proxy that must be trusted for every command. Socketkeeper gives the agent a
 door instead.
 
-You connect once. On macOS and Linux the app opens an OpenSSH ControlMaster and hands you one line:
+You connect once. The app holds your SSH session and hands you one line that reaches it through the
+`socketkeeper-ssh` client. On macOS and Linux the line names the bridge's local Unix socket:
 
 ```
-ssh -S "/tmp/socketkeeper/<16-char-id>.sock" -p 2222 "deploy@host"
+'/Applications/Socketkeeper.app/Contents/MacOS/socketkeeper-ssh' --endpoint '<socket-root>/<16-char-id>.sock'
 ```
 
-On Windows the bridge is an app-held russh session behind a named pipe, reached through the bundled
-`socketkeeper-ssh` client:
+On Windows the bridge is a named pipe:
 
 ```
 & 'C:\path\to\socketkeeper-ssh.exe' --endpoint '\\.\pipe\socketkeeper-<id>'
 ```
 
-Neither line carries a secret. Closing the bridge stops the master (or russh session), deletes the
-socket (or closes the named pipe), and that line stops working for anyone who kept a copy.
+Neither line carries a secret. Closing the bridge stops the app-held SSH session, closes the
+endpoint (removing the socket file or named pipe), and that line stops working for anyone who kept
+a copy.
 
 Named, reusable secrets can be stored in the vault and injected into the SSH channel only after a
 human approves the request in the secret-approval dialog; their values never reach the agent, the
@@ -70,14 +71,17 @@ there is no server, no account, and no escrow.
 
 ## What it does not do
 
-- It does not proxy or restrict the agent's commands. The app grants transport; on Windows the
-  russh session must see the command stream to relay it and gate typed secrets, and both
-  transports append a secret-free activity log (`command-log.jsonl`, shown in the Activity panel)
-  with the command, exit code and duration. Secret values and prompt text are never recorded.
-- It does not hide the mechanism. The socket path is the credential, and the interface says so.
-- macOS, Windows x64 and Linux x86_64 are built and verified. On Unix, bridges use the system
-  OpenSSH ControlMaster; on Windows, bridges use the app-held russh transport over a named pipe,
-  so Git for Windows' MSYS ssh is no longer required for bridging.
+- It does not proxy or restrict the agent's commands. The app grants transport and the held russh
+  session must see the command stream to relay it and gate typed secrets; every transport appends
+  a secret-free activity log (`command-log.jsonl`, shown in the Activity panel) with the command,
+  exit code and duration. Secret values and prompt text are never recorded.
+- It does not hide the mechanism. The endpoint path is the credential, and the interface says so.
+- SSH agent authentication is not supported by the russh transport: a profile that asks for the
+  agent's key is refused on open with a clear message; use a stored key or password instead.
+- macOS, Windows x64 and Linux x86_64 are built and verified. Every platform uses the app-held
+  russh transport: a named pipe on Windows, a Unix domain socket on macOS and Linux. The OpenSSH
+  mux path is retired; the MCP server still reads a legacy registry entry without `transport`
+  as mux for older builds.
 
 ## Agents: the MCP server
 
@@ -105,8 +109,9 @@ cargo build --release --manifest-path mcp/Cargo.toml
 ```
 
 Environment variables: `SOCKETKEEPER_REGISTRY` points at a different registry file,
-`SOCKETKEEPER_SSH` at a different Unix `ssh` binary, `SOCKETKEEPER_CLIENT` overrides the
-Windows `socketkeeper-ssh` client, `SOCKETKEEPER_RELAY_DIR` enables the guest relay described
+`SOCKETKEEPER_SSH` at a different Unix `ssh` binary (only for legacy registry entries without
+`transport`), `SOCKETKEEPER_CLIENT` overrides the `socketkeeper-ssh` client,
+`SOCKETKEEPER_RELAY_DIR` enables the guest relay described
 below, and `SOCKETKEEPER_DATA_DIR` points both the app and this server at a portable data directory:
 the registry is read from `<dir>/bridges.json` instead of the platform app-data directory
 (`SOCKETKEEPER_REGISTRY` still wins when set). Unset, empty, or whitespace-only values keep
@@ -185,10 +190,14 @@ npm run tauri build                        # .app/.dmg, .msi/NSIS .exe, or .deb/
 npm run tauri build -- --bundles appimage   # Linux AppImage only
 ```
 
-Requires Rust 1.90+, Node 20+, and (on Unix) the system OpenSSH client with ControlMaster support.
-Linux builds need the WebKitGTK 4.1 development packages; AppImages need `libfuse2` at runtime or
-`--appimage-extract-and-run`. On Windows, `SOCKETKEEPER_SSH` only overrides the Unix mux path
-used by development tests; production Windows bridges use the bundled russh client.
+Requires Rust 1.90+ and Node 20+. Linux builds need the WebKitGTK 4.1 development packages;
+AppImages need `libfuse2` at runtime or `--appimage-extract-and-run`. Bridges do not need the
+system OpenSSH client: every platform uses the app-held russh transport and the `socketkeeper-ssh`
+client. Build it with
+`cargo build --release --manifest-path src-tauri/Cargo.toml --bin socketkeeper-ssh` and keep it
+beside the app executable: the installed macOS `.app` looks for it in
+`Socketkeeper.app/Contents/MacOS/`, the MCP server looks beside itself, and
+`SOCKETKEEPER_CLIENT` overrides the path.
 
 ## License
 

@@ -12,23 +12,23 @@ La mayoría de las formas de dar acceso a un servidor a un agente entregan un se
 de clave en el repositorio, una contraseña en `.env`, un proxy en el que hay que confiar para cada
 comando. Socketkeeper entrega una puerta.
 
-Tú te conectas una vez. En macOS y Linux la aplicación abre un ControlMaster de OpenSSH y te
-entrega una línea:
+Tú te conectas una vez. La aplicación mantiene tu sesión SSH y te entrega una línea que llega a
+ella mediante el cliente `socketkeeper-ssh`. En macOS y Linux la línea nombra el socket Unix
+local del puente:
 
 ```
-ssh -S "/tmp/socketkeeper/<16-char-id>.sock" -p 2222 "deploy@host"
+'/Applications/Socketkeeper.app/Contents/MacOS/socketkeeper-ssh' --endpoint '<raíz-del-socket>/<id-de-16-caracteres>.sock'
 ```
 
-En Windows el puente es una sesión russh mantenida por la aplicación detrás de una named pipe,
-a la que se llega mediante el cliente `socketkeeper-ssh` incluido:
+En Windows el puente es una named pipe:
 
 ```
 & 'C:\ruta\a\socketkeeper-ssh.exe' --endpoint '\\.\pipe\socketkeeper-<id>'
 ```
 
-Ninguna de las dos líneas contiene secretos. Cerrar el puente detiene el master (o la sesión russh)
-y borra el socket (o cierra la named pipe), de modo que esa línea deja de funcionar para cualquiera
-que haya guardado una copia.
+Ninguna de las dos líneas contiene secretos. Cerrar el puente detiene la sesión SSH mantenida por
+la aplicación, cierra el endpoint (borra el archivo de socket o la named pipe), de modo que esa
+línea deja de funcionar para cualquiera que haya guardado una copia.
 
 Los secretos reutilizables con nombre se guardan en el vault y se inyectan en el canal SSH solo
 después de que una persona apruebe la solicitud en el diálogo de aprobación; sus valores nunca
@@ -74,15 +74,18 @@ como la clave de recuperación, los datos desaparecen: no hay servidor, ni cuent
 
 ## Lo que no hace
 
-- No actúa como proxy ni restringe los comandos del agente. La aplicación concede el transporte; en
-  Windows la sesión russh debe ver el flujo de comandos para retransmitirlo y controlar los secretos
-  escritos, y ambos transportes registran un historial sin secretos (`command-log.jsonl`, visible en
-  el panel de Actividad) con el comando, el código de salida y la duración. Los valores de los
-  secretos y el texto de las peticiones nunca se registran.
-- No oculta el mecanismo. La ruta del socket es la credencial, y la interfaz lo dice así.
-- macOS, Windows x64 y Linux x86_64 están compilados y verificados. En Unix los puentes usan el
-  ControlMaster del OpenSSH del sistema; en Windows usan el transporte russh mantenido por la
-  aplicación sobre una named pipe, por lo que el OpenSSH MSYS de Git for Windows ya no hace falta.
+- No actúa como proxy ni restringe los comandos del agente. La aplicación concede el transporte y
+  la sesión russh mantenida debe ver el flujo de comandos para retransmitirlo y controlar los
+  secretos escritos; todos los transportes registran un historial sin secretos
+  (`command-log.jsonl`, visible en el panel de Actividad) con el comando, el código de salida y la
+  duración. Los valores de los secretos y el texto de las peticiones nunca se registran.
+- No oculta el mecanismo. La ruta del endpoint es la credencial, y la interfaz lo dice así.
+- La autenticación por agente SSH no está soportada por el transporte russh: un perfil que pide la
+  llave del agente se rechaza al abrir con un mensaje claro; usa una llave o contraseña guardada.
+- macOS, Windows x64 y Linux x86_64 están compilados y verificados. Todas las plataformas usan el
+  transporte russh mantenido por la aplicación: named pipe en Windows, socket de dominio Unix en
+  macOS y Linux. La ruta mux de OpenSSH está retirada; el servidor MCP sigue leyendo como mux una
+  entrada antigua del registro sin `transport`.
 
 ## Agentes: el servidor MCP
 
@@ -111,8 +114,9 @@ cargo build --release --manifest-path mcp/Cargo.toml
 ```
 
 Variables de entorno: `SOCKETKEEPER_REGISTRY` apunta a un archivo `bridges.json` diferente,
-`SOCKETKEEPER_SSH` a un binario `ssh` de Unix diferente, `SOCKETKEEPER_CLIENT` sustituye al
-cliente `socketkeeper-ssh` de Windows, `SOCKETKEEPER_RELAY_DIR` activa el relé de invitado
+`SOCKETKEEPER_SSH` a un binario `ssh` de Unix diferente (solo para entradas antiguas del
+registro sin `transport`), `SOCKETKEEPER_CLIENT` sustituye al cliente `socketkeeper-ssh`,
+`SOCKETKEEPER_RELAY_DIR` activa el relé de invitado
 descrito abajo y `SOCKETKEEPER_DATA_DIR` hace que tanto la aplicación como este servidor usen un
 directorio de datos
 portable: el registro se lee desde `<dir>/bridges.json` en lugar del directorio de datos de la
@@ -194,11 +198,14 @@ npm run tauri build                        # .app/.dmg, .msi/.exe NSIS o .deb/Ap
 npm run tauri build -- --bundles appimage   # solo AppImage de Linux
 ```
 
-Requiere Rust 1.90+, Node 20+ y (en Unix) el cliente OpenSSH del sistema con soporte de
-ControlMaster. En Linux hacen falta los paquetes de desarrollo de WebKitGTK 4.1; para ejecutar
-un AppImage se necesita `libfuse2` o `--appimage-extract-and-run`. En Windows,
-`SOCKETKEEPER_SSH` solo sustituye la ruta mux de Unix que usan las pruebas de desarrollo; los
-puentes de producción usan el cliente russh incluido.
+Requiere Rust 1.90+ y Node 20+. En Linux hacen falta los paquetes de desarrollo de WebKitGTK 4.1;
+para ejecutar un AppImage se necesita `libfuse2` o `--appimage-extract-and-run`. Los puentes no
+necesitan el cliente OpenSSH del sistema: todas las plataformas usan el transporte russh mantenido
+por la aplicación y el cliente `socketkeeper-ssh`. Compílalo con
+`cargo build --release --manifest-path src-tauri/Cargo.toml --bin socketkeeper-ssh` y mantenlo
+junto al ejecutable de la aplicación: el `.app` instalado en macOS lo busca en
+`Socketkeeper.app/Contents/MacOS/`, el servidor MCP lo busca junto a sí mismo y
+`SOCKETKEEPER_CLIENT` sustituye la ruta.
 
 ## Licencia
 

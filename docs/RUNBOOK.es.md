@@ -41,10 +41,10 @@ flowchart TD
 |---|---|---|
 | App de Socketkeeper compilada o instalada | ✅ host | ✅ host **y** invitado (copia portable, sin instalar nada en el invitado) |
 | Binario `socketkeeper-mcp` | ✅ host | ✅ host |
-| Cliente `socketkeeper-ssh` | Windows directo: incluido junto a la app | ✅ invitado (lo acciona el watcher) |
+| Cliente `socketkeeper-ssh` | Compilado para el host y colocado junto a la app (macOS: `Socketkeeper.app/Contents/MacOS/`) | ✅ invitado (lo acciona el watcher) |
 | Watcher `socketkeeper-guest` | — | ✅ solo invitado |
 | VMware Tools + carpeta compartida HGFS montada en ambos sentidos | — | ✅ |
-| OpenSSH de Unix con ControlMaster | Directo en macOS/Linux (`ssh` del sistema) | No hace falta en el host (el relé usa la carpeta compartida) |
+| OpenSSH de Unix con ControlMaster | No hace falta: los puentes usan el transporte `russh` mantenido por la app | No hace falta en el host (el relé usa la carpeta compartida) |
 | Ruta de red invitado → servidor SSH (p. ej. VPN del invitado) | — | ✅ el invitado debe poder llegar al servidor |
 
 ### Los cuatro binarios portables
@@ -63,7 +63,7 @@ Copia estos cuatro archivos dentro de `portable/Socketkeeper/`:
 | Archivo | Compilado por | Función |
 |---|---|---|
 | `socketkeeper.exe` | CLI de Tauri | La app de escritorio (vault + master del puente) |
-| `socketkeeper-ssh.exe` | `cargo build --bin socketkeeper-ssh` | Cliente que habla con un puente `russh` por named pipe en Windows |
+| `socketkeeper-ssh.exe` | `cargo build --bin socketkeeper-ssh` | Cliente que habla con un endpoint de puente `russh` (el mismo binario se compila para hosts macOS/Linux y se coloca junto a la app) |
 | `socketkeeper-guest.exe` | `cargo build --bin socketkeeper-guest` | Watcher del invitado que publica el registro del relé |
 | `socketkeeper-mcp.exe` | crate MCP | Servidor MCP por stdio con el que habla el agente |
 
@@ -133,10 +133,11 @@ flowchart LR
 ### A3. Abre el puente
 
 1. En la app, abre el puente para ese perfil.
-2. La app se autentica **una vez**, como tú, y se convierte en el master de la sesión SSH:
-   - Builds macOS/Linux: ControlMaster de OpenSSH detrás de un socket unix.
-   - Builds Windows: el transporte `russh` mantenido por la app detrás del named pipe
+2. La app se autentica **una vez**, como tú, y mantiene la sesión SSH:
+   - Windows: el transporte `russh` mantenido por la app detrás del named pipe
      `\\.\pipe\socketkeeper-<id>`, alcanzado mediante `socketkeeper-ssh`.
+   - macOS/Linux: el mismo transporte `russh` mantenido por la app detrás de un socket de dominio
+     Unix (`<temp>/socketkeeper/<id>.sock`), alcanzado mediante `socketkeeper-ssh`.
 3. La app vuelve a publicar `bridges.json` (id de perfil, etiqueta, host, puerto, usuario,
    `socketPath`, `transport` opcional, momento de apertura). No contiene **ningún secreto**.
 4. Copia el comando para el agente que muestra la app, o deja que el servidor MCP use el
@@ -163,8 +164,8 @@ Variables de entorno opcionales:
 |---|---|
 | `SOCKETKEEPER_REGISTRY` | Leer un `bridges.json` diferente (gana sobre todo lo demás) |
 | `SOCKETKEEPER_DATA_DIR` | Modo portable: registro en `<dir>/bridges.json` (sin definir/vacío = predeterminado de la plataforma) |
-| `SOCKETKEEPER_SSH` | Usar otro binario `ssh` de Unix (ruta mux / MCP) |
-| `SOCKETKEEPER_CLIENT` | Usar otro cliente `socketkeeper-ssh` de Windows |
+| `SOCKETKEEPER_SSH` | Usar otro binario `ssh` de Unix (solo entradas mux antiguas) |
+| `SOCKETKEEPER_CLIENT` | Usar otro cliente `socketkeeper-ssh` |
 | `SOCKETKEEPER_RELAY_DIR` | Activar el relé de invitado (escenario B) |
 
 ### A5. Verifica (resultados esperados)
@@ -399,8 +400,8 @@ borrado.
 | `SOCKETKEEPER_REGISTRY` | App + MCP | Gana sobre `SOCKETKEEPER_DATA_DIR` |
 | `SOCKETKEEPER_DATA_DIR` | App + MCP | Directorio de datos portable; sin definir/vacía/solo espacios conserva el predeterminado de la plataforma |
 | `SOCKETKEEPER_RELAY_DIR` | MCP del host | Activa la fusión del transporte `guest-relay` |
-| `SOCKETKEEPER_SSH` | App / MCP (ruta mux) | Sustituye al cliente OpenSSH de Unix |
-| `SOCKETKEEPER_CLIENT` | App / MCP (ruta russh de Windows) | Sustituye a `socketkeeper-ssh` |
+| `SOCKETKEEPER_SSH` | MCP (entradas mux antiguas) | Sustituye al cliente OpenSSH de Unix |
+| `SOCKETKEEPER_CLIENT` | App / MCP (ruta russh) | Sustituye a `socketkeeper-ssh` |
 
 Constantes del protocolo de relé: heartbeat del registro ≤ 2 s, ventana de frescura del host
 10 s, sondeo del watcher predeterminado 250 ms, límite de captura de salida 100 000 bytes, las
@@ -420,6 +421,8 @@ duplicadas se rechazan.
 | El watcher sigue publicando 0 puentes | Desapareció el registro del invitado (`purge_stale()` al iniciar la app del invitado) | Es fail-closed por diseño: vuelve a abrir el puente en la app del invitado; el watcher lo detecta en un heartbeat |
 | La app portable abre `ERR_CONNECTION_REFUSED` / `localhost:5173` | El binario de la app se compiló con un simple `cargo build --release` | Recompila con `npm run tauri build -- --no-bundle` y vuelve a copiar `socketkeeper.exe` |
 | Windows: `getsockname failed: Not a socket` | El OpenSSH nativo de Win32 no puede multiplexar | Los builds de Windows usan el transporte `russh` mantenido por la app detrás de un named pipe; la ruta mux ya no se usa en producción |
+| El comando del agente falla porque no encuentra `socketkeeper-ssh` | El binario cliente no está junto a la app ni al MCP | Compílalo (`cargo build --release --manifest-path src-tauri/Cargo.toml --bin socketkeeper-ssh`), cópialo junto a la app (macOS: `Socketkeeper.app/Contents/MacOS/`) o al MCP, o define `SOCKETKEEPER_CLIENT` |
+| Abrir falla con `agent authentication is not supported on this transport` | El perfil usa autenticación por agente SSH | Usa un perfil con llave o contraseña guardada; el transporte russh no admite autenticación por agente |
 | `socketkeeper-ssh --help` da error | El cliente no tiene flag `--help` | Es lo esperado: imprime el uso por stderr. Usa `--endpoint <endpoint> --ping` para sondear un puente |
 | La carpeta compartida funciona en un solo sentido | El montaje HGFS no está habilitado en ambos sentidos en los ajustes de VMware | Habilita el recurso compartido con lectura/escritura tanto en los ajustes de la VM como en VMware Tools del invitado |
 | Quedan `req-*.json` tras un timeout | El MCP expiró antes de que respondiera el watcher | Inofensivo pero ruidoso: el watcher purga los restos al iniciar y rechaza ids caducados/duplicados; borra los archivos obsoletos manualmente si hace falta |
