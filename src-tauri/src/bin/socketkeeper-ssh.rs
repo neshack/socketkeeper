@@ -1,12 +1,14 @@
-//! `socketkeeper-ssh`: the Windows client for russh-transport bridges.
+//! `socketkeeper-ssh`: the client for russh-transport bridges.
 //!
 //! Fixed argv contract (the MCP unit depends on this exactly):
 //! `socketkeeper-ssh --endpoint <endpoint> [--ping | --command <string> |
 //! --shell | [--] [command words...]]`
 //!
-//! `--endpoint` accepts the full display form (`\\.\pipe\socketkeeper-<id>`)
-//! or the bare name after the prefix. Exit codes: the remote exit code when
-//! an exit frame arrives; 2 on connection/protocol error; 1 on usage error.
+//! On Windows `--endpoint` accepts the full display form
+//! (`\\.\pipe\socketkeeper-<id>`) or the bare name after the prefix. On Unix
+//! it is the filesystem path of the bridge's local socket
+//! (`<root>/<id>.sock`). Exit codes: the remote exit code when an exit frame
+//! arrives; 2 on connection/protocol error; 1 on usage error.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Mode {
@@ -17,7 +19,8 @@ enum Mode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Config {
-    /// Bare pipe name (the `\\.\pipe\` prefix already stripped).
+    /// Windows: bare pipe name after the `\\.\pipe\` prefix is stripped.
+    /// Unix: the filesystem path of the bridge's local socket.
     endpoint: String,
     mode: Mode,
 }
@@ -35,11 +38,59 @@ const USAGE: &str = concat!(
     "  [--] [words...]        run the words joined by single spaces\n",
 );
 
-/// Strips the `\\.\pipe\` prefix, mirroring `russh_bridge::pipe_name_for`:
-/// interprocess' `GenericNamespaced` prepends the prefix itself, so the
-/// bare name is what gets connected to.
-fn pipe_name(endpoint: &str) -> &str {
-    endpoint.strip_prefix(r"\\.\pipe\").unwrap_or(endpoint)
+#[cfg(unix)]
+const USAGE: &str = concat!(
+    "usage: socketkeeper-ssh --endpoint <endpoint> [--ping | --command <string> | --shell | [--] [command words...]]\n",
+    "\n",
+    "  --endpoint <endpoint>  bridge endpoint: an absolute path like ",
+    "/path/socketkeeper/<id>.sock\n",
+    "  --ping                 exit 0 when the bridge answers\n",
+    "  --command <string>     run exactly this remote command\n",
+    "  --shell                interactive shell session (the default)\n",
+    "  [--] [words...]        run the words joined by single spaces\n",
+);
+
+/// Windows: strips the `\\.\pipe\` prefix, mirroring
+/// `russh_bridge::pipe_name_for`: interprocess' `GenericNamespaced` prepends
+/// the prefix itself, so the bare name is what gets connected to.
+#[cfg(windows)]
+fn normalize_endpoint(endpoint: &str) -> Result<String, String> {
+    let endpoint = endpoint.strip_prefix(r"\\.\pipe\").unwrap_or(endpoint);
+    if endpoint.is_empty() {
+        return Err("missing --endpoint <endpoint>".to_string());
+    }
+    if !endpoint.starts_with("socketkeeper-") || endpoint.len() <= "socketkeeper-".len() {
+        return Err("invalid --endpoint <endpoint>: expected socketkeeper-<id>".to_string());
+    }
+    Ok(endpoint.to_string())
+}
+
+/// Unix: the endpoint is an absolute path whose final component is
+/// `<short-id>.sock`, the shape the app publishes for its per-bridge
+/// filesystem socket. Anything else is refused instead of dialing an
+/// arbitrary local socket.
+#[cfg(unix)]
+fn normalize_endpoint(endpoint: &str) -> Result<String, String> {
+    let path = std::path::Path::new(endpoint);
+    let valid_stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            !stem.is_empty()
+                && stem.chars().count() <= 16
+                && stem.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+    let valid_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension == "sock");
+    if !path.is_absolute() || !valid_stem || !valid_extension {
+        return Err(
+            "invalid --endpoint <endpoint>: expected an absolute path ending in <id>.sock"
+                .to_string(),
+        );
+    }
+    Ok(endpoint.to_string())
 }
 
 /// Maps a remote exit status onto a process exit code. Codes outside the
@@ -152,13 +203,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     }
 
     let endpoint = endpoint.ok_or_else(|| "missing --endpoint <endpoint>".to_string())?;
-    let endpoint = pipe_name(&endpoint);
-    if endpoint.is_empty() {
-        return Err("missing --endpoint <endpoint>".to_string());
-    }
-    if !endpoint.starts_with("socketkeeper-") || endpoint.len() <= "socketkeeper-".len() {
-        return Err("invalid --endpoint <endpoint>: expected socketkeeper-<id>".to_string());
-    }
+    let endpoint = normalize_endpoint(&endpoint)?;
 
     if !trailing.is_empty() {
         if mode.is_some() {
@@ -168,18 +213,11 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     }
 
     Ok(Config {
-        endpoint: endpoint.to_string(),
+        endpoint,
         mode: mode.unwrap_or(Mode::Shell),
     })
 }
 
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("socketkeeper-ssh is a Windows client for russh bridges");
-    std::process::exit(2);
-}
-
-#[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let config = match parse_args(&args) {
@@ -204,14 +242,17 @@ fn main() {
     std::process::exit(code);
 }
 
-#[cfg(windows)]
 mod client {
     use std::io::{self, IsTerminal, Read, Write};
     use std::thread::{self, JoinHandle};
 
     use interprocess::TryClone;
+    use interprocess::local_socket::Stream;
     use interprocess::local_socket::traits::Stream as _;
-    use interprocess::local_socket::{GenericNamespaced, Stream, ToNsName};
+    #[cfg(unix)]
+    use interprocess::local_socket::{GenericFilePath, ToFsName};
+    #[cfg(windows)]
+    use interprocess::local_socket::{GenericNamespaced, ToNsName};
     use socketkeeper_lib::bridge_ipc::{
         KIND_ERROR, KIND_EXIT, KIND_PONG, KIND_REQUEST, KIND_STDERR, KIND_STDIN, KIND_STDIN_EOF,
         KIND_STDOUT, KIND_WINDOW, Request, parse_error, parse_exit, read_frame, request_payload,
@@ -262,8 +303,13 @@ mod client {
     }
 
     fn connect(endpoint: &str) -> Result<Stream, String> {
+        #[cfg(windows)]
         let name = endpoint
             .to_ns_name::<GenericNamespaced>()
+            .map_err(|_| "could not resolve the bridge endpoint".to_string())?;
+        #[cfg(unix)]
+        let name = endpoint
+            .to_fs_name::<GenericFilePath>()
             .map_err(|_| "could not resolve the bridge endpoint".to_string())?;
         Stream::connect(name)
             .map_err(|error| format!("could not connect to the bridge endpoint: {error}"))
@@ -447,6 +493,21 @@ mod tests {
         values.iter().map(|value| value.to_string()).collect()
     }
 
+    fn endpoint_for(id: &str) -> String {
+        #[cfg(windows)]
+        {
+            format!("socketkeeper-{id}")
+        }
+        #[cfg(unix)]
+        {
+            format!("/var/folders/x/socketkeeper/{id}.sock")
+        }
+    }
+
+    fn endpoint() -> String {
+        endpoint_for("abc123")
+    }
+
     #[test]
     fn missing_endpoint_is_a_usage_error() {
         assert!(parse_args(&args(&[])).is_err());
@@ -459,6 +520,7 @@ mod tests {
         assert!(parse_args(&args(&["--endpoint"])).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn ping_with_full_display_endpoint_strips_pipe_prefix() {
         let config = parse_args(&args(&[
@@ -476,6 +538,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn ping_with_bare_endpoint_name() {
         let config =
@@ -484,11 +547,48 @@ mod tests {
         assert_eq!(config.mode, Mode::Ping);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_path_endpoint_is_accepted() {
+        let config = parse_args(&args(&[
+            "--endpoint",
+            "/var/folders/x/socketkeeper/abc123.sock",
+            "--ping",
+        ]))
+        .expect("unix endpoint config");
+        assert_eq!(
+            config,
+            Config {
+                endpoint: "/var/folders/x/socketkeeper/abc123.sock".to_string(),
+                mode: Mode::Ping,
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_endpoint_must_be_an_absolute_socket_path_with_a_short_id_stem() {
+        for bad in [
+            "socketkeeper-abc123",
+            "relative/abc123.sock",
+            "/tmp/abc123",
+            "/tmp/abc-123.sock",
+            "/tmp/.sock",
+            "/tmp/abcdefghijklmnopq.sock",
+            "/tmp/abc 123.sock",
+        ] {
+            assert!(
+                parse_args(&args(&["--endpoint", bad, "--ping"])).is_err(),
+                "endpoint should be rejected: {bad}"
+            );
+        }
+    }
+
     #[test]
     fn command_flag_keeps_the_exact_string() {
         let config = parse_args(&args(&[
             "--endpoint",
-            "socketkeeper-abc123",
+            &endpoint(),
             "--command",
             "echo  hi && ls -la",
         ]))
@@ -500,7 +600,7 @@ mod tests {
     fn trailing_words_after_double_dash_join_with_single_spaces() {
         let config = parse_args(&args(&[
             "--endpoint",
-            "socketkeeper-abc123",
+            &endpoint(),
             "--",
             "ls",
             "-la",
@@ -512,66 +612,43 @@ mod tests {
 
     #[test]
     fn bare_trailing_words_become_the_exec_command() {
-        let config = parse_args(&args(&[
-            "--endpoint",
-            "socketkeeper-abc123",
-            "echo",
-            "hello world",
-        ]))
-        .expect("bare trailing config");
+        let config = parse_args(&args(&["--endpoint", &endpoint(), "echo", "hello world"]))
+            .expect("bare trailing config");
         assert_eq!(config.mode, Mode::Exec("echo hello world".to_string()));
     }
 
     #[test]
     fn shell_flag_selects_shell_mode() {
-        let config =
-            parse_args(&args(&["--endpoint", "socketkeeper-abc123", "--shell"])).expect("shell");
+        let config = parse_args(&args(&["--endpoint", &endpoint(), "--shell"])).expect("shell");
         assert_eq!(config.mode, Mode::Shell);
     }
 
     #[test]
     fn no_mode_flag_defaults_to_shell() {
-        let config = parse_args(&args(&["--endpoint", "socketkeeper-abc123"])).expect("default");
+        let config = parse_args(&args(&["--endpoint", &endpoint()])).expect("default");
         assert_eq!(config.mode, Mode::Shell);
     }
 
     #[test]
     fn unknown_flag_is_a_usage_error() {
-        let error = parse_args(&args(&["--endpoint", "socketkeeper-abc123", "--bogus"]))
+        let error = parse_args(&args(&["--endpoint", &endpoint(), "--bogus"]))
             .expect_err("unknown flag must fail");
         assert!(error.contains("--bogus"), "{error}");
     }
 
     #[test]
     fn command_flag_without_value_is_a_usage_error() {
-        assert!(parse_args(&args(&["--endpoint", "socketkeeper-abc123", "--command"])).is_err());
+        assert!(parse_args(&args(&["--endpoint", &endpoint(), "--command"])).is_err());
     }
 
     #[test]
     fn conflicting_mode_flags_are_a_usage_error() {
-        assert!(
-            parse_args(&args(&[
-                "--endpoint",
-                "socketkeeper-abc123",
-                "--ping",
-                "--shell"
-            ]))
-            .is_err()
-        );
+        assert!(parse_args(&args(&["--endpoint", &endpoint(), "--ping", "--shell"])).is_err());
     }
 
     #[test]
     fn trailing_words_after_ping_are_a_usage_error() {
-        assert!(
-            parse_args(&args(&[
-                "--endpoint",
-                "socketkeeper-abc123",
-                "--ping",
-                "--",
-                "ls",
-            ]))
-            .is_err()
-        );
+        assert!(parse_args(&args(&["--endpoint", &endpoint(), "--ping", "--", "ls",])).is_err());
     }
 
     #[test]
@@ -579,15 +656,16 @@ mod tests {
         assert!(
             parse_args(&args(&[
                 "--endpoint",
-                "socketkeeper-a",
+                &endpoint_for("a"),
                 "--endpoint",
-                "socketkeeper-b",
+                &endpoint_for("b"),
                 "--ping"
             ]))
             .is_err()
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn arbitrary_pipe_endpoint_is_rejected() {
         assert!(
@@ -608,7 +686,7 @@ mod tests {
         assert!(
             parse_args(&args(&[
                 "--endpoint",
-                "socketkeeper-abc123",
+                &endpoint(),
                 "--command",
                 "ls",
                 "--command",
