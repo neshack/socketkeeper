@@ -6,27 +6,21 @@
 //! secret gate records only that a decision happened, never what it was.
 
 use std::path::Path;
-#[cfg(any(windows, test))]
 use std::path::PathBuf;
-#[cfg(any(windows, test))]
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
-#[cfg(windows)]
 use crate::model::now_millis;
 
 pub const LOG_FILE_NAME: &str = "command-log.jsonl";
 /// Most entries `list_command_log` returns, newest first.
 pub const MAX_ENTRIES: usize = 200;
 /// Commands are truncated to this many characters in the recorder.
-#[cfg(any(windows, test))]
 pub const MAX_COMMAND_CHARS: usize = 500;
 /// Maximum file size before `FileCommandLog::record` rotates to the newest lines.
-#[cfg(any(windows, test))]
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
-#[cfg(any(windows, test))]
 const ROTATE_KEEP_LINES: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +37,6 @@ pub struct CommandLogEntry {
     pub duration_ms: Option<i64>,
 }
 
-#[cfg(windows)]
 impl CommandLogEntry {
     pub fn new(
         profile_id: &str,
@@ -67,31 +60,26 @@ impl CommandLogEntry {
 
 /// The recorder both transports write through. Implementations must never
 /// fail the caller: recording is best-effort audit, not a gate.
-#[cfg(any(windows, test))]
 pub trait CommandAudit: Send + Sync {
     fn record(&self, entry: &CommandLogEntry);
 }
 
 /// A recorder that does nothing. Tests inject it where a file is beside the
 /// point.
-#[cfg(windows)]
 #[allow(dead_code)]
 pub struct NoOpCommandAudit;
 
-#[cfg(windows)]
 impl CommandAudit for NoOpCommandAudit {
     fn record(&self, _entry: &CommandLogEntry) {}
 }
 
 /// Appends one JSON line per entry to `path`, flushing per record so a
 /// crash does not lose the tail of the audit trail.
-#[cfg(any(windows, test))]
 pub struct FileCommandLog {
     path: PathBuf,
     inner: Mutex<()>,
 }
 
-#[cfg(any(windows, test))]
 impl FileCommandLog {
     pub fn new(path: PathBuf) -> Self {
         Self {
@@ -101,7 +89,6 @@ impl FileCommandLog {
     }
 }
 
-#[cfg(any(windows, test))]
 impl CommandAudit for FileCommandLog {
     fn record(&self, entry: &CommandLogEntry) {
         // Best-effort: a failed append must never fail the command it audits,
@@ -150,7 +137,6 @@ impl CommandAudit for FileCommandLog {
     }
 }
 
-#[cfg(any(windows, test))]
 fn rotate_log(path: &Path, keep_lines: usize) -> Result<(), AppError> {
     let bytes = std::fs::read(path)?;
     let content = String::from_utf8_lossy(&bytes);
@@ -166,7 +152,6 @@ fn rotate_log(path: &Path, keep_lines: usize) -> Result<(), AppError> {
     crate::private_fs::write_private_atomic(path, rotated.as_bytes())
 }
 
-#[cfg(any(windows, test))]
 pub fn truncate_command(command: &str) -> String {
     command.chars().take(MAX_COMMAND_CHARS).collect()
 }

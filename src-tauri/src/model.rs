@@ -184,7 +184,6 @@ pub struct VaultCreated {
 /// `socketkeeper://secret-request` event. It carries no secret: the value
 /// the human chooses travels only through `answer_secret_request` and from
 /// there straight into the SSH channel.
-#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretRequestPayload {

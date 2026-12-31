@@ -1,43 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::process::Child;
-use std::process::{Command, Stdio};
-#[cfg(any(windows, test))]
-use std::sync::Arc;
-use std::sync::Mutex;
+#[cfg(windows)]
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use zeroize::Zeroizing;
-#[cfg(windows)]
 use zeroize::Zeroizing;
 
-use crate::command_log::LOG_FILE_NAME;
-#[cfg(windows)]
-use crate::command_log::{CommandAudit, FileCommandLog};
+use crate::command_log::{CommandAudit, FileCommandLog, LOG_FILE_NAME};
 use crate::error::AppError;
-#[cfg(windows)]
-use crate::model::SecretRequestPayload;
-use crate::model::{AuthRef, BridgeSnapshot, Profile, now_millis};
+use crate::model::{AuthRef, BridgeSnapshot, Profile, SecretRequestPayload, now_millis};
 
-#[cfg(unix)]
-const SOCKET_WAIT: Duration = Duration::from_secs(20);
-#[cfg(unix)]
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
-/// Upper bound for one readiness probe session. A probe that cannot complete
-/// a session within this window is retried until `SOCKET_WAIT` expires.
-#[cfg(unix)]
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Upper bound for a single `ssh -O <op>` control query so a hung master
-/// cannot deadlock `BridgeManager.running`.
-#[cfg(unix)]
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// macOS `sun_path` is 104 bytes including the NUL terminator. Stay under it.
 const UNIX_SOCKET_LIMIT: usize = 100;
 
@@ -53,9 +30,9 @@ pub struct RegistryEntry {
     pub port: u16,
     pub user: String,
     pub socket_path: String,
-    /// Which transport serves this bridge. Absent on entries written by
-    /// older builds (and on the Unix OpenSSH mux): the MCP server treats a
-    /// missing transport as the mux path.
+    /// Which transport serves this bridge. Entries this build writes say
+    /// `russh`; older builds wrote no transport for the OpenSSH mux path,
+    /// which the MCP server keeps reading as the legacy mux.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     pub opened_at: i64,
@@ -68,44 +45,17 @@ struct RegistryFile {
     bridges: Vec<RegistryEntry>,
 }
 
-enum RunningInner {
-    /// An OpenSSH ControlMaster child process on Unix.
-    #[cfg(unix)]
-    Process(Child),
-    #[cfg(windows)]
-    Russh(crate::russh_bridge::ServerHandle),
-}
-
 struct RunningBridge {
-    inner: RunningInner,
+    server: crate::russh_bridge::ServerHandle,
     workdir: PathBuf,
-    #[cfg(unix)]
-    socket: PathBuf,
-    #[cfg(unix)]
-    destination: String,
-    #[cfg(unix)]
-    port: u16,
     opened_at: i64,
     dead: bool,
     entry: RegistryEntry,
 }
 
 impl RunningBridge {
-    #[cfg(unix)]
-    fn is_process(&self) -> bool {
-        matches!(self.inner, RunningInner::Process(_))
-    }
-
     fn is_publishable(&self) -> bool {
-        if self.dead {
-            return false;
-        }
-        match &self.inner {
-            #[cfg(unix)]
-            RunningInner::Process(_) => self.socket.exists(),
-            #[cfg(windows)]
-            RunningInner::Russh(server) => !server.is_finished(),
-        }
+        !self.dead && !self.server.is_finished()
     }
 }
 
@@ -113,7 +63,6 @@ impl RunningBridge {
 /// implementation emits the `socketkeeper://secret-request` event; tests
 /// pass a recorder. A bridge built without one has nobody to ask, so a
 /// detected prompt is denied immediately and the session fails closed.
-#[cfg(windows)]
 pub trait SecretRequests: Send + Sync {
     fn ask(&self, payload: &SecretRequestPayload);
 }
@@ -132,41 +81,31 @@ impl Drop for OpeningGuard<'_> {
 }
 
 /// Owns the live bridges. One bridge per profile, each with its own
-/// socket (Unix) or named pipe (Windows), and closing it is what revokes
-/// the agent's access.
+/// endpoint (a named pipe on Windows, a filesystem socket on Unix), and
+/// closing it is what revokes the agent's access.
 pub struct BridgeManager {
-    /// `None` when the platform has no multiplexing-capable ssh installed;
-    /// opening a bridge then reports that instead of spawning a broken one.
-    #[cfg(unix)]
-    ssh: Option<PathBuf>,
     root: PathBuf,
     registry_path: PathBuf,
     command_log_path: PathBuf,
-    /// The audit recorder every russh session of this manager writes
-    /// through. On the Unix mux path it is simply never handed to a session.
-    #[cfg(windows)]
+    /// The audit recorder every russh session of this manager writes through.
     audit: Arc<dyn CommandAudit>,
     socket_root: PathBuf,
     running: Mutex<HashMap<String, RunningBridge>>,
     opening: Mutex<HashSet<String>>,
     close_all_epoch: AtomicU64,
-    /// Prompts waiting for a human. Shared with every session task of the
-    /// Windows transport so `answer_secret_request` can complete a request
-    /// that a shell session raised.
-    #[cfg(windows)]
+    /// Prompts waiting for a human. Shared with every session task so
+    /// `answer_secret_request` can complete a request that a shell session
+    /// raised.
     pending: Arc<Mutex<HashMap<String, crate::russh_bridge::PendingSecret>>>,
     /// Where a request goes to reach the window.
-    #[cfg(windows)]
     requests: Option<Arc<dyn SecretRequests>>,
-    /// Owns the russh sessions and IPC listeners on Windows. Tasks spawned
-    /// on it outlive any single `block_on`, which is what keeps a bridge
-    /// alive after `open` returns.
-    #[cfg(windows)]
+    /// Owns the russh sessions and IPC listeners. Tasks spawned on it
+    /// outlive any single `block_on`, which is what keeps a bridge alive
+    /// after `open` returns.
     runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl BridgeManager {
-    #[cfg(windows)]
     pub fn new(
         root: PathBuf,
         registry_path: PathBuf,
@@ -185,23 +124,7 @@ impl BridgeManager {
             close_all_epoch: AtomicU64::new(0),
             pending: Arc::new(Mutex::new(HashMap::new())),
             requests,
-            runtime: windows_runtime(),
-        }
-    }
-
-    #[cfg(not(windows))]
-    pub fn new(root: PathBuf, registry_path: PathBuf) -> Self {
-        let command_log_path = command_log_path_for(&root, &registry_path);
-        Self {
-            #[cfg(unix)]
-            ssh: default_ssh(),
-            root,
-            registry_path,
-            command_log_path,
-            socket_root: short_socket_root(),
-            running: Mutex::new(HashMap::new()),
-            opening: Mutex::new(HashSet::new()),
-            close_all_epoch: AtomicU64::new(0),
+            runtime: russh_runtime(),
         }
     }
 
@@ -252,55 +175,29 @@ impl BridgeManager {
             .unwrap_or(0)
     }
 
-    /// The ssh binary that can multiplex, or a clear error when the platform
-    /// has none.
-    #[cfg(unix)]
-    fn ssh(&self) -> Result<&Path, AppError> {
-        self.ssh
-            .as_deref()
-            .ok_or_else(|| AppError::Bridge("OpenSSH client was not found".into()))
-    }
-
-    /// Whether a running bridge is currently serving. For a mux master
-    /// that is the control socket answering; for a russh session it is
-    /// the session/IPC task still running.
+    /// Whether a running bridge is currently serving: the session/IPC task
+    /// is still running.
     fn bridge_healthy(&self, rb: &RunningBridge) -> bool {
-        if rb.dead {
-            return false;
-        }
-        match &rb.inner {
-            #[cfg(unix)]
-            RunningInner::Process(_) => rb.socket.exists() && self.check_master(rb),
-            #[cfg(windows)]
-            RunningInner::Russh(server) => !server.is_finished(),
-        }
+        !rb.dead && !rb.server.is_finished()
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(dir: &Path, ssh: PathBuf) -> Self {
-        #[cfg(not(unix))]
-        let _ = ssh;
+    pub(crate) fn for_test(dir: &Path) -> Self {
         let root = dir.join("bridges");
         let registry_path = dir.join("bridges.json");
         let command_log_path = command_log_path_for(&root, &registry_path);
         Self {
-            #[cfg(unix)]
-            ssh: Some(ssh),
             root,
             registry_path,
             command_log_path: command_log_path.clone(),
-            #[cfg(windows)]
             audit: Arc::new(FileCommandLog::new(command_log_path)),
             socket_root: dir.join("sockets"),
             running: Mutex::new(HashMap::new()),
             opening: Mutex::new(HashSet::new()),
             close_all_epoch: AtomicU64::new(0),
-            #[cfg(windows)]
             pending: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(windows)]
             requests: None,
-            #[cfg(windows)]
-            runtime: windows_runtime(),
+            runtime: russh_runtime(),
         }
     }
 
@@ -309,7 +206,6 @@ impl BridgeManager {
     /// never resolve a request that already expired, and a decision that fails
     /// (a profile without a stored password, say) leaves the request open so
     /// the human can retry within the timeout.
-    #[cfg(windows)]
     pub fn resolve_secret_request<F>(&self, id: &str, resolve: F) -> Result<(), AppError>
     where
         F: FnOnce(
@@ -319,7 +215,7 @@ impl BridgeManager {
         crate::russh_bridge::resolve_secret(&self.pending, id, resolve)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub fn insert_pending_for_test(
         &self,
         profile_id: &str,
@@ -337,6 +233,38 @@ impl BridgeManager {
         )
         .map(|(payload, receiver)| (payload.id, receiver))
         .expect("registering a test secret request")
+    }
+
+    /// Inserts a bridge backed by a live listener handle without a network
+    /// session, so command tests can observe revocation of an open bridge.
+    #[cfg(test)]
+    pub(crate) fn open_placeholder_for_test(&self, profile_id: &str) -> String {
+        let endpoint = self.endpoint_for(profile_id).expect("placeholder endpoint");
+        #[cfg(unix)]
+        fs::write(&endpoint, b"placeholder").expect("placeholder endpoint file");
+        let now = now_millis();
+        let entry = RegistryEntry {
+            profile_id: profile_id.to_string(),
+            label: "placeholder".to_string(),
+            host: "staging.example.edu".to_string(),
+            port: 2222,
+            user: "deploy".to_string(),
+            socket_path: endpoint.clone(),
+            transport: Some("russh".to_string()),
+            opened_at: now,
+        };
+        let rb = RunningBridge {
+            server: crate::russh_bridge::alive_server_for_test(&endpoint),
+            workdir: self.root.join(short_id(profile_id)),
+            opened_at: now,
+            dead: false,
+            entry,
+        };
+        if let Ok(mut guard) = self.running.lock() {
+            guard.insert(profile_id.to_string(), rb);
+            self.publish(&guard);
+        }
+        endpoint
     }
 
     /// Rewrites the non-secret bridge registry so the MCP server sees exactly the
@@ -376,12 +304,7 @@ impl BridgeManager {
             if rb.dead {
                 continue;
             }
-            let exited = match &mut rb.inner {
-                #[cfg(unix)]
-                RunningInner::Process(child) => matches!(child.try_wait(), Ok(Some(_))),
-                #[cfg(windows)]
-                RunningInner::Russh(server) => server.is_finished(),
-            };
+            let exited = rb.server.is_finished();
             if exited {
                 rb.dead = true;
                 transitioned = true;
@@ -415,11 +338,7 @@ impl BridgeManager {
                     } else {
                         None
                     },
-                    detail: (!healthy).then(|| match &rb.inner {
-                        #[cfg(windows)]
-                        RunningInner::Russh(_) => "the session stopped answering".to_string(),
-                        _ => "the socket is gone or the master stopped answering".to_string(),
-                    }),
+                    detail: (!healthy).then(|| "the session stopped answering".to_string()),
                     opened_at: Some(rb.opened_at),
                 }
             }
@@ -466,12 +385,11 @@ impl BridgeManager {
         };
 
         if let Some(mut stale) = stale {
-            #[cfg(windows)]
             crate::russh_bridge::deny_secrets_for_profile(&self.pending, &profile.id);
             self.teardown_running(&mut stale);
         }
 
-        match self.build_transport(profile, key_pem, password) {
+        match self.build_russh_bridge(profile, key_pem, password) {
             Ok(mut rb) => {
                 let mut guard = self
                     .running
@@ -501,45 +419,24 @@ impl BridgeManager {
         }
     }
 
-    /// Builds a bridge on this platform's transport: the russh session on
-    /// Windows, the OpenSSH ControlMaster on Unix.
-    #[cfg(windows)]
-    fn build_transport(
-        &self,
-        profile: &Profile,
-        key_pem: Option<&str>,
-        password: Option<&str>,
-    ) -> Result<RunningBridge, AppError> {
-        self.build_russh_bridge(profile, key_pem, password)
-    }
-
-    #[cfg(unix)]
-    fn build_transport(
-        &self,
-        profile: &Profile,
-        key_pem: Option<&str>,
-        password: Option<&str>,
-    ) -> Result<RunningBridge, AppError> {
-        let workdir = self.root.join(short_id(&profile.id));
-        let _ = fs::remove_dir_all(&workdir);
-        create_private_dir(&workdir)?;
-        let socket = self.socket_path_for(&profile.id)?;
-        match self.build_master(profile, key_pem, password, &workdir, &socket) {
-            Ok(rb) => Ok(rb),
-            Err(error) => {
-                // A failed open must not leave a key or an askpass helper behind.
-                let _ = fs::remove_dir_all(&workdir);
-                let _ = fs::remove_file(&socket);
-                Err(error)
-            }
+    /// The agent-facing endpoint of one bridge: a named pipe on Windows, a
+    /// filesystem Unix socket under the short private socket root elsewhere.
+    fn endpoint_for(&self, profile_id: &str) -> Result<String, AppError> {
+        #[cfg(windows)]
+        {
+            let _ = self;
+            Ok(crate::russh_bridge::endpoint_for(&short_id(profile_id)))
+        }
+        #[cfg(unix)]
+        {
+            self.endpoint_path_for(profile_id)
+                .map(|path| path.display().to_string())
         }
     }
 
-    /// Windows transport: authenticate a russh session in-process, bind
-    /// the per-bridge IPC endpoint, and prove readiness with a ping
-    /// before the bridge is reported open. No credential is written to
-    /// disk on this path.
-    #[cfg(windows)]
+    /// Authenticate a russh session in-process, bind the per-bridge IPC
+    /// endpoint, and prove readiness with a ping. No credential is written
+    /// to disk.
     fn build_russh_bridge(
         &self,
         profile: &Profile,
@@ -564,8 +461,8 @@ impl BridgeManager {
         let runtime = self
             .runtime
             .as_ref()
-            .ok_or_else(|| AppError::Bridge("the Windows transport is unavailable".into()))?;
-        let short = short_id(&profile.id);
+            .ok_or_else(|| AppError::Bridge("the bridge runtime is unavailable".into()))?;
+        let endpoint = self.endpoint_for(&profile.id)?;
         let secrets = crate::russh_bridge::SecretChannel::new(
             profile.id.clone(),
             profile.label.clone(),
@@ -581,7 +478,8 @@ impl BridgeManager {
             let session =
                 crate::russh_bridge::connect(&profile.host, profile.port, &profile.user, auth)
                     .await?;
-            let server = crate::russh_bridge::start(session, &short, secrets, audit).await?;
+            let server =
+                crate::russh_bridge::start(session, endpoint.clone(), secrets, audit).await?;
             if let Err(error) = crate::russh_bridge::ping(server.endpoint()).await {
                 let mut server = server;
                 server.request_shutdown();
@@ -590,10 +488,9 @@ impl BridgeManager {
             }
             Ok::<_, AppError>(server)
         })?;
-        let endpoint = server.endpoint().to_string();
         let opened_at = now_millis();
         Ok(RunningBridge {
-            inner: RunningInner::Russh(server),
+            server,
             workdir: self.root.join(short_id(&profile.id)),
             opened_at,
             dead: false,
@@ -610,125 +507,12 @@ impl BridgeManager {
         })
     }
 
+    /// The endpoint socket must fit in `sun_path` (104 bytes on macOS). The
+    /// app data directory alone is ~59 bytes and a full UUID adds 37 more, so
+    /// the endpoint lives in a short private directory under the system temp
+    /// dir.
     #[cfg(unix)]
-    fn build_master(
-        &self,
-        profile: &Profile,
-        key_pem: Option<&str>,
-        password: Option<&str>,
-        workdir: &Path,
-        socket: &Path,
-    ) -> Result<RunningBridge, AppError> {
-        let destination = format!("{}@{}", profile.user, profile.host);
-
-        let mut command = Command::new(self.ssh()?);
-        command
-            .arg("-F")
-            .arg("/dev/null")
-            .arg("-M")
-            .arg("-S")
-            .arg(socket)
-            .arg("-o")
-            .arg("ControlPersist=no")
-            .arg("-o")
-            .arg("StrictHostKeyChecking=accept-new")
-            .arg("-o")
-            .arg("ConnectTimeout=15")
-            .arg("-o")
-            .arg("LogLevel=ERROR")
-            .arg("-p")
-            .arg(profile.port.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-
-        let mut secret_files: Vec<PathBuf> = Vec::new();
-
-        match &profile.auth {
-            AuthRef::Key { .. } => {
-                let pem = key_pem.ok_or_else(|| {
-                    AppError::Bridge("this profile's key is missing from the vault".into())
-                })?;
-                let key_path = workdir.join("identity");
-                write_secret_file(&key_path, pem.as_bytes(), 0o600)?;
-                secret_files.push(key_path.clone());
-                command
-                    .arg("-i")
-                    .arg(&key_path)
-                    .arg("-o")
-                    .arg("IdentitiesOnly=yes");
-                // A stored password is only an answer for a prompt that really
-                // comes: publickey stays the first attempt, and BatchMode would
-                // suppress the prompt entirely.
-                match password {
-                    Some(password) => {
-                        attach_askpass(&mut command, password, workdir, &mut secret_files)?
-                    }
-                    None => {
-                        command.arg("-o").arg("BatchMode=yes");
-                    }
-                }
-            }
-            AuthRef::Agent => {
-                command.arg("-o").arg("BatchMode=yes");
-            }
-            AuthRef::Password => {
-                let password = password.ok_or_else(|| {
-                    AppError::Bridge("this profile's password is missing from the vault".into())
-                })?;
-                attach_askpass(&mut command, password, workdir, &mut secret_files)?;
-            }
-        }
-
-        let log_path = workdir.join("ssh.log");
-        let log = crate::private_fs::create_private_file(&log_path, 0o600)?;
-        crate::private_fs::restrict_path(&log_path)?;
-        command.stderr(Stdio::from(log));
-        command.arg("-N").arg("--").arg(&destination);
-
-        let child = command
-            .spawn()
-            .map_err(|e| AppError::Bridge(format!("could not start ssh: {e}")))?;
-        let opened_at = now_millis();
-        let entry = RegistryEntry {
-            profile_id: profile.id.clone(),
-            label: profile.label.clone(),
-            host: profile.host.clone(),
-            port: profile.port,
-            user: profile.user.clone(),
-            socket_path: socket.display().to_string(),
-            transport: None,
-            opened_at,
-        };
-        let mut rb = RunningBridge {
-            inner: RunningInner::Process(child),
-            workdir: workdir.to_path_buf(),
-            socket: socket.to_path_buf(),
-            destination,
-            port: profile.port,
-            opened_at,
-            dead: false,
-            entry,
-        };
-
-        if let Err(error) = self.wait_until_ready(&mut rb, &log_path) {
-            self.stop_running(&mut rb);
-            return Err(error);
-        }
-
-        // The handshake secrets are only needed until a real session through
-        // the master has succeeded (see `wait_until_ready`); remove them now
-        // that the master is authenticated and serving sessions.
-        for file in secret_files {
-            let _ = fs::remove_file(file);
-        }
-        Ok(rb)
-    }
-
-    /// The control socket must fit in `sun_path` (104 bytes on macOS). The app
-    /// data directory alone is ~59 bytes and a full UUID adds 37 more, so the
-    /// socket lives in a short private directory under the system temp dir.
-    #[cfg(unix)]
-    fn socket_path_for(&self, profile_id: &str) -> Result<PathBuf, AppError> {
+    fn endpoint_path_for(&self, profile_id: &str) -> Result<PathBuf, AppError> {
         create_private_dir(&self.socket_root)?;
         let path = self
             .socket_root
@@ -742,20 +526,19 @@ impl BridgeManager {
     }
 
     fn teardown_running(&self, rb: &mut RunningBridge) {
-        #[cfg(unix)]
-        self.ask_master_to_exit(rb);
         self.stop_running(rb);
         let _ = fs::remove_dir_all(&rb.workdir);
         #[cfg(unix)]
-        if rb.is_process() {
-            let _ = fs::remove_file(&rb.socket);
+        {
+            // The listener reclaims its socket file on drop; remove any stale
+            // path defensively so a closed bridge never leaves the door behind.
+            let _ = fs::remove_file(&rb.entry.socket_path);
         }
     }
 
     pub fn close(&self, profile_id: &str) -> Result<BridgeSnapshot, AppError> {
         // Closing is revocation: a prompt still waiting for a human can no
         // longer be answered, so it resolves as denied before the session goes.
-        #[cfg(windows)]
         crate::russh_bridge::deny_secrets_for_profile(&self.pending, profile_id);
         let mut guard = self
             .running
@@ -770,7 +553,6 @@ impl BridgeManager {
 
     pub fn close_all(&self) {
         self.close_all_epoch.fetch_add(1, Ordering::SeqCst);
-        #[cfg(windows)]
         crate::russh_bridge::deny_all_secrets(&self.pending);
         if let Ok(mut guard) = self.running.lock() {
             for (_, mut rb) in guard.drain() {
@@ -780,120 +562,13 @@ impl BridgeManager {
         }
     }
 
-    #[cfg(unix)]
-    fn wait_until_ready(&self, rb: &mut RunningBridge, log_path: &Path) -> Result<(), AppError> {
-        let deadline = Instant::now() + SOCKET_WAIT;
-        loop {
-            let exited = match &mut rb.inner {
-                RunningInner::Process(child) => child.try_wait(),
-                #[cfg(windows)]
-                RunningInner::Russh(_) => Ok(None),
-            };
-            if let Ok(Some(status)) = exited {
-                let log = fs::read_to_string(log_path).unwrap_or_default();
-                let reason = log.trim();
-                let detail = if reason.is_empty() {
-                    format!("ssh exited with {status}")
-                } else {
-                    format!("ssh exited with {status}: {reason}")
-                };
-                return Err(AppError::Bridge(trim_detail(&detail)));
-            }
-            // `-O check` only proves the master process answers; it can pass
-            // while the handshake is still in flight (or stuck waiting for a
-            // credential). The bridge is ready only once a real session
-            // through the socket succeeds, so the handshake secrets are not
-            // removed from under a master that still needs them.
-            if rb.socket.exists() && self.check_master(rb) && self.probe_master_session(rb) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(AppError::Bridge("the server did not answer in time".into()));
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-    }
-
-    #[cfg(unix)]
-    fn check_master(&self, rb: &RunningBridge) -> bool {
-        self.run_control(rb, "check").is_ok()
-    }
-
-    /// Opens one throwaway session through the control socket and reports
-    /// whether the master completed the handshake. The probe must never
-    /// succeed by falling back to a direct connection, so it allows no
-    /// authentication method at all: only a session served by the already
-    /// authenticated master can pass. Bounded by `PROBE_TIMEOUT`.
-    #[cfg(unix)]
-    fn probe_master_session(&self, rb: &RunningBridge) -> bool {
-        let mut command = match self.ssh() {
-            Ok(ssh) => Command::new(ssh),
-            Err(_) => return false,
-        };
-        command
-            .arg("-F")
-            .arg("/dev/null")
-            .arg("-S")
-            .arg(&rb.socket)
-            .arg("-p")
-            .arg(rb.port.to_string())
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-o")
-            .arg("PreferredAuthentications=none")
-            .arg("-T")
-            .arg("--")
-            .arg(&rb.destination)
-            .arg("true")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(_) => return false,
-        };
-        let deadline = Instant::now() + PROBE_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return false;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => return false,
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    fn ask_master_to_exit(&self, rb: &RunningBridge) {
-        if rb.is_process() {
-            let _ = self.run_control(rb, "exit");
-        }
-    }
-
-    /// Stops whichever transport a bridge is running on. For a russh
-    /// bridge this asks the session task to disconnect and close its
-    /// listener (revoking the endpoint), bounded so a stuck task cannot
+    /// Stops the russh bridge: asks the session task to disconnect and close
+    /// its listener (revoking the endpoint), bounded so a stuck task cannot
     /// wedge the UI thread; the task is aborted as a fallback.
     fn stop_running(&self, rb: &mut RunningBridge) {
-        match &mut rb.inner {
-            #[cfg(unix)]
-            RunningInner::Process(child) => {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            #[cfg(windows)]
-            RunningInner::Russh(server) => self.shutdown_russh(server),
-        }
+        self.shutdown_russh(&mut rb.server);
     }
 
-    #[cfg(windows)]
     fn shutdown_russh(&self, server: &mut crate::russh_bridge::ServerHandle) {
         server.request_shutdown();
         if let Some(runtime) = self.runtime.as_ref() {
@@ -904,77 +579,11 @@ impl BridgeManager {
         server.abort();
     }
 
-    #[cfg(unix)]
-    fn run_control(&self, rb: &RunningBridge, operation: &str) -> Result<(), AppError> {
-        if !rb.is_process() {
-            return Err(AppError::Bridge("the master is not answering".into()));
-        }
-        let mut command = Command::new(self.ssh()?);
-        command
-            .arg("-F")
-            .arg("/dev/null")
-            .arg("-S")
-            .arg(&rb.socket)
-            .arg("-p")
-            .arg(rb.port.to_string())
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-O")
-            .arg(operation)
-            .arg("--")
-            .arg(&rb.destination)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = command
-            .spawn()
-            .map_err(|e| AppError::Bridge(format!("could not query the master: {e}")))?;
-        let deadline = Instant::now() + CONTROL_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    return if status.success() {
-                        Ok(())
-                    } else {
-                        Err(AppError::Bridge("the master is not answering".into()))
-                    };
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(AppError::Bridge("the master is not answering".into()));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(AppError::Bridge(format!("could not query the master: {e}")));
-                }
-            }
-        }
-    }
-
     fn agent_command(&self, rb: &RunningBridge) -> Option<String> {
-        #[cfg(windows)]
-        {
-            let RunningInner::Russh(_) = &rb.inner;
-            // No reusable `ssh -S` command exists for these bridges: the
-            // command names the client binary and the pipe endpoint.
-            let client = resolve_socketkeeper_ssh_client()?;
-            Some(windows_russh_agent_command(&client, &rb.entry.socket_path))
-        }
-        #[cfg(unix)]
-        {
-            let _ = self.ssh.as_deref()?;
-            Some(format!(
-                "ssh -S {} -p {} \"{}\"",
-                shell_single_quote(&rb.socket.display().to_string()),
-                rb.port,
-                rb.destination
-            ))
-        }
+        // No reusable `ssh -S` command exists for these bridges: the command
+        // names the client binary and the endpoint.
+        let client = resolve_socketkeeper_ssh_client()?;
+        Some(russh_agent_command(&client, &rb.entry.socket_path))
     }
 }
 
@@ -982,24 +591,6 @@ impl Drop for BridgeManager {
     fn drop(&mut self) {
         self.close_all();
     }
-}
-
-#[cfg(unix)]
-fn trim_detail(text: &str) -> String {
-    let single_line = text.replace('\n', " ");
-    truncate_chars(single_line.trim(), 240)
-}
-
-/// Truncates on a character boundary. Slicing a `String` by bytes panics when the
-/// cut lands inside a multi-byte character, and server banners are not ASCII.
-#[cfg(unix)]
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(3)).collect();
-    out.push_str("...");
-    out
 }
 
 /// The audit log lives beside the registry (the app data directory, the
@@ -1148,15 +739,9 @@ fn process_is_alive(_pid: u32) -> bool {
     false
 }
 
-#[cfg(unix)]
-fn default_ssh() -> Option<PathBuf> {
-    Some(PathBuf::from("ssh"))
-}
-
-/// The runtime that owns every Windows russh session. `None` only when
-/// the OS refuses to build one; opening a bridge then fails cleanly.
-#[cfg(windows)]
-fn windows_runtime() -> Option<tokio::runtime::Runtime> {
+/// The runtime that owns every russh session and IPC listener. `None` only
+/// when the OS refuses to build one; opening a bridge then fails cleanly.
+fn russh_runtime() -> Option<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1166,7 +751,6 @@ fn windows_runtime() -> Option<tokio::runtime::Runtime> {
 /// Finds the `socketkeeper-ssh` client binary: beside the running app
 /// first (the installed layout), then the workspace build outputs, the
 /// same search `resolve_mcp_binary` uses for the MCP server.
-#[cfg(windows)]
 fn resolve_socketkeeper_ssh_client() -> Option<PathBuf> {
     let binary = format!("socketkeeper-ssh{}", std::env::consts::EXE_SUFFIX);
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -1195,17 +779,30 @@ fn resolve_socketkeeper_ssh_client() -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
-#[cfg(windows)]
-fn windows_russh_agent_command(client: &Path, endpoint: &str) -> String {
-    // PowerShell single-quoted strings are literal; a doubled single
-    // quote is the only escape. The endpoint is generated by the app,
-    // but escape anyway: this string is pasted into an agent.
-    let quote = |value: &str| value.replace('\'', "''");
-    format!(
-        "& '{}' --endpoint '{}'",
-        quote(&client.display().to_string()),
-        quote(endpoint)
-    )
+/// The copyable agent command for one open bridge. Windows produces the
+/// PowerShell form (`& '...' --endpoint '...'`); Unix produces a POSIX shell
+/// line with both words single-quoted.
+fn russh_agent_command(client: &Path, endpoint: &str) -> String {
+    #[cfg(windows)]
+    {
+        // PowerShell single-quoted strings are literal; a doubled single
+        // quote is the only escape. The endpoint is generated by the app,
+        // but escape anyway: this string is pasted into an agent.
+        let quote = |value: &str| value.replace('\'', "''");
+        format!(
+            "& '{}' --endpoint '{}'",
+            quote(&client.display().to_string()),
+            quote(endpoint)
+        )
+    }
+    #[cfg(unix)]
+    {
+        format!(
+            "{} --endpoint {}",
+            shell_single_quote(&client.display().to_string()),
+            shell_single_quote(endpoint)
+        )
+    }
 }
 
 #[cfg(unix)]
@@ -1213,636 +810,9 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-#[cfg(unix)]
-fn askpass_script(password: &str) -> Zeroizing<String> {
-    // Shell single-quote escaping: close the quote, emit an escaped quote, reopen.
-    let escaped = Zeroizing::new(password.replace('\'', "'\\''"));
-    Zeroizing::new(format!(
-        "#!/bin/sh\nprintf '%s\\n' '{}'\n",
-        escaped.as_str()
-    ))
-}
-
-/// Writes the askpass helper for `password` and points ssh at it. `ssh` exec()s
-/// this program, so it needs the execute bit; 0700 keeps it readable and
-/// executable only by this user. The path is recorded so a failed open or a
-/// close removes it along with the rest of the workdir.
-#[cfg(unix)]
-fn attach_askpass(
-    command: &mut Command,
-    password: &str,
-    workdir: &Path,
-    secret_files: &mut Vec<PathBuf>,
-) -> Result<(), AppError> {
-    let askpass = workdir.join("askpass.sh");
-    write_secret_file(&askpass, askpass_script(password).as_bytes(), 0o700)?;
-    secret_files.push(askpass.clone());
-    command
-        .env("SSH_ASKPASS", &askpass)
-        .env("SSH_ASKPASS_REQUIRE", "force");
-    Ok(())
-}
-
 fn create_private_dir(dir: &Path) -> Result<(), AppError> {
     crate::private_fs::ensure_private_dir(dir)?;
     Ok(())
-}
-
-#[cfg(unix)]
-fn write_secret_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), AppError> {
-    use std::io::Write;
-    let mut file = crate::private_fs::create_private_file(path, mode)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    crate::private_fs::restrict_path(path)?;
-    Ok(())
-}
-
-// The transport tests spawn POSIX shell stubs and inspect unix file modes.
-// Windows coverage for the portable paths lives in cross_platform_tests below.
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    fn stub_ssh(dir: &Path) -> PathBuf {
-        let path = dir.join("ssh-stub");
-        let script = r#"#!/bin/sh
-sock=""
-op=""
-argv="$*"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -S) sock="$2"; shift 2 ;;
-    -O) op="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
-if [ "$op" = "check" ]; then if [ -e "$sock" ]; then exit 0; else exit 255; fi; fi
-case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
-if [ -n "$sock" ]; then : > "$sock"; sleep 30; fi
-exit 0
-"#;
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    fn sample_profile() -> Profile {
-        Profile {
-            id: "profile-1".into(),
-            label: "roadmap".into(),
-            host: "staging.example.edu".into(),
-            port: 2222,
-            user: "deploy".into(),
-            auth: AuthRef::Key {
-                key_id: "key-1".into(),
-            },
-            created_at: 0,
-            last_opened_at: None,
-        }
-    }
-
-    const PEM: &str =
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-material\n-----END OPENSSH PRIVATE KEY-----\n";
-
-    #[test]
-    fn open_creates_a_socket_and_an_agent_command() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), stub_ssh(dir.path()));
-        let snapshot = manager.open(&sample_profile(), Some(PEM), None).unwrap();
-        assert_eq!(snapshot.phase, "open");
-        let socket = snapshot.socket_path.unwrap();
-        assert!(Path::new(&socket).exists());
-        let command = snapshot.agent_command.unwrap();
-        assert!(command.contains("-S"));
-        assert!(command.contains("-p 2222"));
-        assert!(command.contains("\"deploy@staging.example.edu\""));
-    }
-
-    #[test]
-    fn closing_removes_the_socket_and_the_workdir() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), stub_ssh(dir.path()));
-        let profile = sample_profile();
-        let snapshot = manager.open(&profile, Some(PEM), None).unwrap();
-        let socket = snapshot.socket_path.unwrap();
-        let closed = manager.close(&profile.id).unwrap();
-        assert_eq!(closed.phase, "closed");
-        assert!(!Path::new(&socket).exists());
-        assert!(
-            !dir.path()
-                .join("bridges")
-                .join(short_id(&profile.id))
-                .exists()
-        );
-    }
-
-    #[test]
-    fn opening_twice_is_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), stub_ssh(dir.path()));
-        let profile = sample_profile();
-        let first = manager.open(&profile, Some(PEM), None).unwrap();
-        let second = manager.open(&profile, Some(PEM), None).unwrap();
-        assert_eq!(first.socket_path, second.socket_path);
-    }
-
-    #[test]
-    fn the_private_key_does_not_survive_a_successful_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), stub_ssh(dir.path()));
-        let profile = sample_profile();
-        manager.open(&profile, Some(PEM), None).unwrap();
-        let identity = dir
-            .path()
-            .join("bridges")
-            .join(short_id("profile-1"))
-            .join("identity");
-        assert!(
-            !identity.exists(),
-            "identity file should be removed after handshake"
-        );
-    }
-
-    #[test]
-    fn the_registry_publishes_live_bridges_and_no_secret() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), stub_ssh(dir.path()));
-        let profile = sample_profile();
-
-        manager.open(&profile, Some(PEM), None).unwrap();
-        let registry = fs::read_to_string(dir.path().join("bridges.json")).unwrap();
-        assert!(registry.contains("staging.example.edu"));
-        assert!(registry.contains("deploy"));
-        // The published file must never carry key material.
-        assert!(!registry.contains("fake-material"));
-        assert!(!registry.contains("identity"));
-
-        manager.close(&profile.id).unwrap();
-        let registry = fs::read_to_string(dir.path().join("bridges.json")).unwrap();
-        assert!(!registry.contains("staging.example.edu"));
-    }
-
-    #[test]
-    fn password_auth_uses_an_executable_askpass_helper() {
-        let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("ssh-askpass-stub");
-        let script = r#"#!/bin/sh
-sock=""
-op=""
-argv="$*"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -S) sock="$2"; shift 2 ;;
-    -O) op="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
-if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
-[ -x "$SSH_ASKPASS" ] || exit 98
-[ "$("$SSH_ASKPASS")" = "correct horse" ] || exit 99
-: > "$sock"
-sleep 30
-"#;
-        fs::write(&stub, script).unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let manager = BridgeManager::for_test(dir.path(), stub);
-        let mut profile = sample_profile();
-        profile.auth = AuthRef::Password;
-
-        let snapshot = manager.open(&profile, None, Some("correct horse")).unwrap();
-        assert_eq!(snapshot.phase, "open");
-    }
-
-    #[test]
-    fn open_waits_for_a_real_session_before_removing_the_askpass_helper() {
-        let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("ssh-probe-stub");
-        let counter = dir.path().join("probe-count");
-        let marker = dir.path().join("probe-ready");
-        let script = format!(
-            r#"#!/bin/sh
-sock=""
-op=""
-argv="$*"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -S) sock="$2"; shift 2 ;;
-    -O) op="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
-if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$argv" in
-  *PreferredAuthentications=none*)
-    n=0
-    if [ -f "{counter}" ]; then n=$(cat "{counter}"); fi
-    n=$((n + 1))
-    echo "$n" > "{counter}"
-    askpass="$(dirname "$0")/bridges/profile1/askpass.sh"
-    if [ "$n" -ge 3 ] && [ -x "$askpass" ]; then : > "{marker}"; exit 0; fi
-    exit 255 ;;
-esac
-[ -x "$SSH_ASKPASS" ] || exit 98
-: > "$sock"
-sleep 30
-"#,
-            counter = counter.display(),
-            marker = marker.display()
-        );
-        fs::write(&stub, script).unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let manager = BridgeManager::for_test(dir.path(), stub);
-        let mut profile = sample_profile();
-        profile.auth = AuthRef::Password;
-
-        let snapshot = manager.open(&profile, None, Some("correct horse")).unwrap();
-        assert_eq!(snapshot.phase, "open");
-        assert!(
-            marker.exists(),
-            "open returned before a real session through the master succeeded"
-        );
-        let attempts: u32 = fs::read_to_string(&counter)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(attempts >= 3, "session probe attempts: {attempts}");
-        let workdir = dir.path().join("bridges").join(short_id(&profile.id));
-        assert!(
-            !workdir.join("askpass.sh").exists(),
-            "askpass helper should be removed once the session probe has succeeded"
-        );
-        manager.close(&profile.id).unwrap();
-    }
-
-    #[test]
-    fn key_auth_with_a_stored_password_uses_askpass_and_stays_interactive() {
-        let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("ssh-key-askpass-stub");
-        let argv_log = dir.path().join("ssh-argv.txt");
-        let script = format!(
-            r#"#!/bin/sh
-echo "$@" >> "{log}"
-sock=""
-op=""
-argv="$*"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -S) sock="$2"; shift 2 ;;
-    -O) op="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
-if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
-[ -x "$SSH_ASKPASS" ] || exit 98
-[ "$("$SSH_ASKPASS")" = "correct horse" ] || exit 99
-: > "$sock"
-sleep 30
-"#,
-            log = argv_log.display()
-        );
-        fs::write(&stub, script).unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let manager = BridgeManager::for_test(dir.path(), stub);
-        let snapshot = manager
-            .open(&sample_profile(), Some(PEM), Some("correct horse"))
-            .unwrap();
-        assert_eq!(snapshot.phase, "open");
-
-        let argv = fs::read_to_string(&argv_log).unwrap();
-        let master = argv
-            .lines()
-            .find(|line| line.contains(" -N "))
-            .expect("the master spawn must be recorded");
-        assert!(
-            master.contains("-i "),
-            "the key must still be offered first: {master}"
-        );
-        assert!(
-            !master.contains("BatchMode=yes"),
-            "BatchMode disables the stored password: {master}"
-        );
-    }
-
-    /// Records what the stub was asked to do, so the tests can check the real
-    /// argv and the helper mode instead of trusting the implementation.
-    fn recording_stub(dir: &Path, log: &Path) -> PathBuf {
-        let path = dir.join("ssh-recording-stub");
-        // `ls -ld | cut -c1-10` keeps the mode check portable across BSD and
-        // GNU userlands; `stat -f` is macOS-only.
-        let script = format!(
-            r#"#!/bin/sh
-argv="$*"
-echo "ARGV $argv" >> "{log}"
-sock=""
-op=""
-identity=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -S) sock="$2"; shift 2 ;;
-    -O) op="$2"; shift 2 ;;
-    -i) identity="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
-if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$argv" in *PreferredAuthentications=none*) echo "PROBE=session" >> "{log}"; exit 0 ;; esac
-if [ -n "$SSH_ASKPASS" ]; then
-  echo "ASKPASS_ENV=set" >> "{log}"
-  echo "ASKPASS_MODE=$(ls -ld "$SSH_ASKPASS" | cut -c1-10)" >> "{log}"
-  got=$("$SSH_ASKPASS")
-  if [ "$got" = "correct horse" ]; then echo "ASKPASS_OUT=ok" >> "{log}"; else echo "ASKPASS_OUT=bad" >> "{log}"; fi
-else
-  echo "ASKPASS_ENV=unset" >> "{log}"
-fi
-if [ -n "$identity" ]; then echo "IDENTITY_MODE=$(ls -ld "$identity" | cut -c1-10)" >> "{log}"; fi
-case "$argv" in
-  *BatchMode=yes*) echo "BATCHMODE=yes" >> "{log}" ;;
-  *) echo "BATCHMODE=no" >> "{log}" ;;
-esac
-: > "$sock"
-sleep 30
-"#,
-            log = log.display()
-        );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    #[test]
-    fn key_password_askpass_modes_and_no_secret_in_argv_or_registry() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("argv.txt");
-        let stub = recording_stub(dir.path(), &log);
-        let manager = BridgeManager::for_test(dir.path(), stub);
-        let profile = sample_profile();
-        let snapshot = manager
-            .open(&profile, Some(PEM), Some("correct horse"))
-            .unwrap();
-        assert_eq!(snapshot.phase, "open");
-        let command = snapshot.agent_command.clone().expect("open bridge command");
-        assert!(!command.contains("correct horse"), "{command}");
-        assert!(!command.to_lowercase().contains("askpass"), "{command}");
-
-        let recorded = fs::read_to_string(&log).unwrap();
-        assert!(recorded.contains("ASKPASS_ENV=set"), "{recorded}");
-        assert!(recorded.contains("ASKPASS_MODE=-rwx------"), "{recorded}");
-        assert!(recorded.contains("ASKPASS_OUT=ok"), "{recorded}");
-        assert!(recorded.contains("IDENTITY_MODE=-rw-------"), "{recorded}");
-        assert!(recorded.contains("BATCHMODE=no"), "{recorded}");
-        let master = recorded
-            .lines()
-            .find(|line| line.starts_with("ARGV ") && line.contains(" -N "))
-            .expect("master argv");
-        assert!(master.contains(" -i "), "{master}");
-        assert!(!master.contains("BatchMode=yes"), "{master}");
-        assert!(!master.contains("correct horse"), "{master}");
-        let check = recorded
-            .lines()
-            .find(|line| line.contains(" -O check "))
-            .expect("check argv");
-        assert!(check.contains("BatchMode=yes"), "{check}");
-        assert!(!check.contains(" -N "), "{check}");
-
-        let workdir = dir.path().join("bridges").join(short_id(&profile.id));
-        assert!(!workdir.join("askpass.sh").exists());
-        assert!(!workdir.join("identity").exists());
-        let registry = fs::read_to_string(dir.path().join("bridges.json")).unwrap();
-        assert!(!registry.contains("correct horse"), "{registry}");
-        assert!(!registry.contains("PRIVATE KEY"), "{registry}");
-        assert!(!registry.contains("askpass"), "{registry}");
-        manager.close(&profile.id).unwrap();
-    }
-
-    #[test]
-    fn key_without_password_keeps_batchmode_and_writes_no_askpass() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("argv.txt");
-        let stub = recording_stub(dir.path(), &log);
-        let manager = BridgeManager::for_test(dir.path(), stub);
-        let profile = sample_profile();
-        manager.open(&profile, Some(PEM), None).unwrap();
-        let recorded = fs::read_to_string(&log).unwrap();
-        assert!(recorded.contains("ASKPASS_ENV=unset"), "{recorded}");
-        assert!(recorded.contains("BATCHMODE=yes"), "{recorded}");
-        let master = recorded
-            .lines()
-            .find(|line| line.starts_with("ARGV ") && line.contains(" -N "))
-            .expect("master argv");
-        assert!(master.contains(" -i "), "{master}");
-        assert!(master.contains("BatchMode=yes"), "{master}");
-        let workdir = dir.path().join("bridges").join(short_id(&profile.id));
-        assert!(!workdir.join("askpass.sh").exists());
-        manager.close(&profile.id).unwrap();
-    }
-
-    #[test]
-    fn agent_auth_writes_no_askpass_even_with_a_supplied_password() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("argv.txt");
-        let stub = recording_stub(dir.path(), &log);
-        let manager = BridgeManager::for_test(dir.path(), stub);
-        let mut profile = sample_profile();
-        profile.auth = AuthRef::Agent;
-        manager.open(&profile, None, Some("correct horse")).unwrap();
-        let recorded = fs::read_to_string(&log).unwrap();
-        assert!(recorded.contains("ASKPASS_ENV=unset"), "{recorded}");
-        assert!(recorded.contains("BATCHMODE=yes"), "{recorded}");
-        let master = recorded
-            .lines()
-            .find(|line| line.starts_with("ARGV ") && line.contains(" -N "))
-            .expect("master argv");
-        assert!(!master.contains(" -i "), "{master}");
-        assert!(master.contains("BatchMode=yes"), "{master}");
-        let workdir = dir.path().join("bridges").join(short_id(&profile.id));
-        assert!(!workdir.join("askpass.sh").exists());
-        manager.close(&profile.id).unwrap();
-    }
-
-    #[test]
-    fn key_plus_password_failures_remove_the_workdir_and_echo_no_secret() {
-        let spawn_dir = tempfile::tempdir().unwrap();
-        let spawn_manager =
-            BridgeManager::for_test(spawn_dir.path(), spawn_dir.path().join("no-such-ssh"));
-        let error = spawn_manager
-            .open(&sample_profile(), Some(PEM), Some("correct horse"))
-            .unwrap_err();
-        assert!(error.to_string().contains("could not start ssh"), "{error}");
-        assert!(
-            !spawn_dir
-                .path()
-                .join("bridges")
-                .join(short_id("profile-1"))
-                .exists()
-        );
-
-        let exit_dir = tempfile::tempdir().unwrap();
-        let stub = exit_dir.path().join("ssh-failing-stub");
-        fs::write(
-            &stub,
-            "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n",
-        )
-        .unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-        let exit_manager = BridgeManager::for_test(exit_dir.path(), stub);
-        let error = exit_manager
-            .open(&sample_profile(), Some(PEM), Some("correct horse"))
-            .unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("Permission denied"), "{text}");
-        assert!(!text.contains("correct horse"), "{text}");
-        assert!(
-            !exit_dir
-                .path()
-                .join("bridges")
-                .join(short_id("profile-1"))
-                .exists()
-        );
-    }
-
-    #[test]
-    fn agent_command_single_quotes_socket_metacharacters() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut manager = BridgeManager::for_test(dir.path(), stub_ssh(dir.path()));
-        manager.socket_root = dir.path().join("a$HOME`id`'q");
-        let profile = sample_profile();
-        let snapshot = manager.open(&profile, Some(PEM), None).unwrap();
-        let command = snapshot.agent_command.unwrap();
-        let expected_socket = format!(
-            "'{}'",
-            manager
-                .socket_root
-                .join("profile1.sock")
-                .display()
-                .to_string()
-                .replace('\'', "'\\''")
-        );
-        assert!(command.contains(&expected_socket), "{command}");
-        assert!(command.contains("-p 2222"), "{command}");
-        manager.close(&profile.id).unwrap();
-    }
-
-    #[test]
-    fn ssh_invocations_isolate_config_and_terminate_options() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("argv.txt");
-        let stub = recording_stub(dir.path(), &log);
-        let manager = BridgeManager::for_test(dir.path(), stub);
-        let profile = sample_profile();
-        manager.open(&profile, Some(PEM), None).unwrap();
-        let recorded = fs::read_to_string(&log).unwrap();
-        for line in recorded.lines().filter(|l| l.starts_with("ARGV ")) {
-            assert!(line.contains("-F /dev/null"), "{line}");
-            assert!(line.contains(" -- deploy@staging.example.edu"), "{line}");
-        }
-        manager.close(&profile.id).unwrap();
-    }
-
-    #[test]
-    fn snapshot_reaps_dead_master_and_removes_it_from_registry() {
-        let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), stub_ssh(dir.path()));
-        let profile = sample_profile();
-        let snapshot = manager.open(&profile, Some(PEM), None).unwrap();
-        assert_eq!(snapshot.phase, "open");
-        assert!(
-            fs::read_to_string(dir.path().join("bridges.json"))
-                .unwrap()
-                .contains("staging.example.edu")
-        );
-
-        // Simulate the master dying unexpectedly (exit / kill) while the socket
-        // file still lingers on disk.
-        {
-            let mut guard = manager.running.lock().unwrap();
-            let rb = guard.get_mut(&profile.id).unwrap();
-            let RunningInner::Process(child) = &mut rb.inner;
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-
-        let snap = manager.snapshot(&profile);
-        assert_eq!(snap.phase, "stale");
-        let registry = fs::read_to_string(dir.path().join("bridges.json")).unwrap();
-        assert!(
-            !registry.contains("staging.example.edu"),
-            "dead bridge must be removed from bridges.json: {registry}"
-        );
-        manager.close(&profile.id).unwrap();
-    }
-
-    #[test]
-    fn open_cancels_when_close_all_runs_concurrently() {
-        let dir = tempfile::tempdir().unwrap();
-        let entered = dir.path().join("entered");
-        let release = dir.path().join("release");
-        let stub = dir.path().join("ssh-race-stub");
-        let script = format!(
-            r#"#!/bin/sh
-sock=""
-op=""
-argv="$*"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -S) sock="$2"; shift 2 ;;
-    -O) op="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
-if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
-: > "{entered}"
-while [ ! -e "{release}" ]; do sleep 0.02; done
-: > "$sock"
-sleep 30
-"#,
-            entered = entered.display(),
-            release = release.display()
-        );
-        fs::write(&stub, script).unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let manager = Arc::new(BridgeManager::for_test(dir.path(), stub));
-        let mgr_open = Arc::clone(&manager);
-        let profile = sample_profile();
-        let profile_clone = profile.clone();
-        let handle = std::thread::spawn(move || mgr_open.open(&profile_clone, Some(PEM), None));
-
-        while !entered.exists() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        manager.close_all();
-        fs::write(&release, b"").unwrap();
-
-        let result = handle.join().unwrap();
-        assert!(
-            result.is_err(),
-            "open must fail after close_all: {result:?}"
-        );
-        assert_eq!(manager.snapshot(&profile).phase, "closed");
-        assert!(
-            !dir.path()
-                .join("bridges")
-                .join(short_id(&profile.id))
-                .exists(),
-            "cancelled open must clean up its workdir"
-        );
-    }
 }
 
 /// Tests that run on every platform: no shell stubs, no unix file modes.
@@ -1868,37 +838,62 @@ mod cross_platform_tests {
     #[test]
     fn unknown_profile_reports_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let manager = BridgeManager::for_test(dir.path());
         assert_eq!(manager.snapshot(&sample_profile()).phase, "closed");
     }
 
     #[test]
     fn a_bridge_without_its_key_fails_cleanly() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let manager = BridgeManager::for_test(dir.path());
         let error = manager.open(&sample_profile(), None, None).unwrap_err();
         assert!(error.to_string().contains("key is missing"));
     }
 
     #[test]
-    fn a_spawn_failure_leaves_no_secret_in_the_workdir() {
+    fn agent_auth_profiles_are_refused_on_the_russh_transport() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), dir.path().join("no-such-ssh"));
-        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-material\n-----END OPENSSH PRIVATE KEY-----\n";
-        assert!(manager.open(&sample_profile(), Some(pem), None).is_err());
-
-        let workdir = dir.path().join("bridges").join(short_id("profile-1"));
+        let manager = BridgeManager::for_test(dir.path());
+        let mut profile = sample_profile();
+        profile.auth = AuthRef::Agent;
+        let error = manager.open(&profile, None, None).unwrap_err();
         assert!(
-            !workdir.join("identity").exists(),
-            "private key left on disk"
+            error
+                .to_string()
+                .contains("agent authentication is not supported"),
+            "{error}"
         );
-        assert!(!workdir.join("askpass.sh").exists(), "askpass left on disk");
+        assert!(
+            !manager
+                .socket_root
+                .join(format!("{}.sock", short_id(&profile.id)))
+                .exists(),
+            "a refused open must not leave an endpoint behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_endpoint_path_for_a_profile_lives_in_the_private_socket_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = BridgeManager::for_test(dir.path());
+        let path = manager.endpoint_path_for("profile-1").unwrap();
+        assert_eq!(path, manager.socket_root.join("profile1.sock"));
+        assert!(path.as_os_str().len() <= UNIX_SOCKET_LIMIT);
+        let mode = fs::metadata(&manager.socket_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]
     fn snapshot_does_not_block_and_purge_respects_socket_root() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let manager = BridgeManager::for_test(dir.path());
         let profile = sample_profile();
 
         fs::create_dir_all(&manager.socket_root).unwrap();
@@ -1937,7 +932,7 @@ mod cross_platform_tests {
     #[test]
     fn purge_stale_runs_when_the_owner_is_this_process() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let manager = BridgeManager::for_test(dir.path());
         manager.purge_stale().unwrap();
         let owner = dir.path().join("bridges.owner");
         fs::write(&owner, std::process::id().to_string()).unwrap();
@@ -1956,7 +951,7 @@ mod cross_platform_tests {
     #[test]
     fn purge_stale_keeps_a_live_owners_bridges() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let manager = BridgeManager::for_test(dir.path());
         manager.purge_stale().unwrap();
         let marker = manager.root.join("marker");
         fs::write(&marker, b"x").unwrap();
@@ -1990,11 +985,10 @@ mod cross_platform_tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn closing_one_bridge_denies_only_its_pending_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let manager = BridgeManager::for_test(dir.path());
         let (_closed_id, mut closed_rx) = manager.insert_pending_for_test("profile-1");
         let (_kept_id, mut kept_rx) = manager.insert_pending_for_test("profile-2");
 
@@ -2010,11 +1004,10 @@ mod cross_platform_tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn closing_every_bridge_denies_every_pending_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = BridgeManager::for_test(dir.path(), PathBuf::from("ssh"));
+        let manager = BridgeManager::for_test(dir.path());
         let (_id, mut rx) = manager.insert_pending_for_test("profile-1");
 
         manager.close_all();
@@ -2024,8 +1017,8 @@ mod cross_platform_tests {
 
     #[cfg(windows)]
     #[test]
-    fn the_windows_russh_agent_command_names_client_and_endpoint() {
-        let command = windows_russh_agent_command(
+    fn the_russh_agent_command_names_client_and_pipe_endpoint_on_windows() {
+        let command = russh_agent_command(
             Path::new("C:\\Program Files\\Socketkeeper\\socketkeeper-ssh.exe"),
             r"\\.\pipe\socketkeeper-abc123",
         );
@@ -2033,6 +1026,21 @@ mod cross_platform_tests {
             command,
             "& 'C:\\Program Files\\Socketkeeper\\socketkeeper-ssh.exe' \
              --endpoint '\\\\.\\pipe\\socketkeeper-abc123'"
+        );
+        assert!(!command.contains("-S"), "{command}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_russh_agent_command_names_client_and_socket_endpoint_on_unix() {
+        let command = russh_agent_command(
+            Path::new("/Applications/Socketkeeper.app/Contents/MacOS/socketkeeper-ssh"),
+            "/var/folders/x/socketkeeper/abc123.sock",
+        );
+        assert_eq!(
+            command,
+            "'/Applications/Socketkeeper.app/Contents/MacOS/socketkeeper-ssh' \
+             --endpoint '/var/folders/x/socketkeeper/abc123.sock'"
         );
         assert!(!command.contains("-S"), "{command}");
     }

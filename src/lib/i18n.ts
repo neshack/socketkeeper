@@ -38,10 +38,10 @@ export function translateError(raw: string): string {
       "El archivo no parece una llave privada SSH válida.",
     "stored vault data is corrupted":
       "Los datos guardados en la bóveda están dañados.",
-    "secret approval is only available on the Windows transport":
-      "La aprobación de secretos solo está disponible en el transporte de Windows.",
-    "the Windows transport is unavailable":
-      "El transporte de Windows no está disponible.",
+    "the bridge runtime is unavailable":
+      "El runtime del puente no está disponible.",
+    "agent authentication is not supported on this transport; use a stored key or password for this profile":
+      "La autenticación por agente SSH no está disponible en este transporte; usa una llave o contraseña guardada para este perfil.",
     "vault lock poisoned":
       "El estado interno de la bóveda quedó bloqueado.",
     "encryption failed":

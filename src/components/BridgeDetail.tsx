@@ -83,7 +83,7 @@ export function BridgeDetail({
   const [dangerOpen, setDangerOpen] = useState(() => readBoolPref("sk.panel.danger", false));
 
   const isOpen = bridge.phase === "open";
-  const transportLabel = isWindows ? "russh · Named pipe" : "ControlMaster · Socket Unix";
+  const transportLabel = isWindows ? "russh · Named pipe" : "russh · Socket Unix";
 
   useEffect(() => {
     return () => {

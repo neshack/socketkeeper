@@ -7,7 +7,6 @@ mod error;
 mod keys;
 mod model;
 mod private_fs;
-#[cfg(windows)]
 pub mod russh_bridge;
 mod vault;
 #[cfg(test)]
@@ -19,22 +18,18 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use bridge::BridgeManager;
-#[cfg(windows)]
 use bridge::SecretRequests;
 use commands::AppState;
-#[cfg(windows)]
 use model::SecretRequestPayload;
 use vault::Vault;
 
 /// Delivers a secret-approval request to the webview. The shell session that
 /// raises it runs on the bridge runtime thread; `AppHandle` is the
 /// thread-safe door back into Tauri, and the payload never carries a secret.
-#[cfg(windows)]
 struct TauriSecretRequests {
     app: tauri::AppHandle,
 }
 
-#[cfg(windows)]
 impl SecretRequests for TauriSecretRequests {
     fn ask(&self, payload: &SecretRequestPayload) {
         use tauri::Emitter;
@@ -78,22 +73,13 @@ pub fn run() {
             let data_dir = data_dir_from_env(env_data_dir.as_deref(), &fallback_data_dir);
             crate::private_fs::ensure_private_dir(&data_dir)?;
             let bridges_dir = data_dir.join("bridges");
-            #[cfg(windows)]
-            let bridges = {
-                let requests: Option<Arc<dyn SecretRequests>> =
-                    Some(Arc::new(TauriSecretRequests {
-                        app: app.handle().clone(),
-                    }));
-                Arc::new(BridgeManager::new(
-                    bridges_dir,
-                    data_dir.join("bridges.json"),
-                    requests,
-                ))
-            };
-            #[cfg(not(windows))]
+            let requests: Option<Arc<dyn SecretRequests>> = Some(Arc::new(TauriSecretRequests {
+                app: app.handle().clone(),
+            }));
             let bridges = Arc::new(BridgeManager::new(
                 bridges_dir,
                 data_dir.join("bridges.json"),
+                requests,
             ));
             if let Err(err) = bridges.purge_stale() {
                 log::warn!("could not purge stale bridge state: {err}");

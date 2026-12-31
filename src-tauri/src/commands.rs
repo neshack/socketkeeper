@@ -417,7 +417,6 @@ pub(crate) fn delete_secret_from(vault: &Vault, id: &str) -> Result<(), AppError
 
 /// Reads one stored secret by id. The value is zeroized on drop and the error
 /// never interpolates it.
-#[cfg(any(windows, test))]
 pub(crate) fn stored_secret_value(store: &Store, id: &str) -> Result<Zeroizing<String>, AppError> {
     store
         .secrets
@@ -548,7 +547,6 @@ pub(crate) fn answer_secret_request_with(
     source: &str,
     value: Option<&str>,
 ) -> Result<(), AppError> {
-    #[cfg(windows)]
     {
         state.bridges.resolve_secret_request(id, |pending| {
             // Only an approval from stored material needs the vault; a deny
@@ -579,13 +577,6 @@ pub(crate) fn answer_secret_request_with(
             )
         })
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (state, id, action, source, value);
-        Err(AppError::Bridge(
-            "secret approval is only available on the Windows transport".into(),
-        ))
-    }
 }
 
 /// The human's answer resolved into the secret (if any) the session types.
@@ -594,7 +585,6 @@ pub(crate) fn answer_secret_request_with(
 /// secret, and every error is written to stay free of the value itself.
 /// `stored_secret` is whatever the caller read from the vault for the chosen
 /// source: the profile password or the reusable secret behind the given id.
-#[cfg(any(windows, test))]
 pub(crate) fn secret_for_answer(
     stored_secret: Option<&str>,
     action: &str,
@@ -967,7 +957,6 @@ mod tests {
         ));
     }
 
-    #[cfg(windows)]
     fn test_state(dir: &std::path::Path) -> (AppState, Arc<BridgeManager>) {
         use crate::crypto::KdfParams;
 
@@ -988,7 +977,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let bridges = Arc::new(BridgeManager::for_test(dir, PathBuf::from("ssh")));
+        let bridges = Arc::new(BridgeManager::for_test(dir));
         let state = AppState {
             vault,
             bridges: Arc::clone(&bridges),
@@ -996,7 +985,6 @@ mod tests {
         (state, bridges)
     }
 
-    #[cfg(windows)]
     #[test]
     fn an_approval_from_the_stored_password_never_leaves_the_backend() {
         let dir = tempfile::tempdir().unwrap();
@@ -1009,7 +997,6 @@ mod tests {
         assert_eq!(secret.as_str(), "stored-secret");
     }
 
-    #[cfg(windows)]
     #[test]
     fn an_approval_typed_in_the_dialog_reaches_the_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -1022,12 +1009,11 @@ mod tests {
         assert_eq!(secret.as_str(), "typed-value");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_deny_works_even_while_the_vault_is_locked() {
         let dir = tempfile::tempdir().unwrap();
         let vault = Arc::new(Vault::new(dir.path().to_path_buf()));
-        let bridges = Arc::new(BridgeManager::for_test(dir.path(), PathBuf::from("ssh")));
+        let bridges = Arc::new(BridgeManager::for_test(dir.path()));
         let state = AppState {
             vault,
             bridges: Arc::clone(&bridges),
@@ -1039,7 +1025,6 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Ok(None)));
     }
 
-    #[cfg(windows)]
     #[test]
     fn an_approval_from_a_stored_secret_reaches_the_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -1056,7 +1041,6 @@ mod tests {
         assert_eq!(secret.as_str(), "reusable-value");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_stale_stored_secret_answer_leaves_the_request_pending_for_a_retry() {
         let dir = tempfile::tempdir().unwrap();
@@ -1081,6 +1065,20 @@ mod tests {
         answer_secret_request_with(&state, &id, "approve", "typed", Some("retry-value")).unwrap();
         let secret = receiver.try_recv().unwrap().expect("approved after retry");
         assert_eq!(secret.as_str(), "retry-value");
+    }
+
+    #[test]
+    fn secret_approval_answers_are_not_refused_by_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault::new(dir.path().to_path_buf()));
+        let bridges = Arc::new(BridgeManager::for_test(dir.path()));
+        let state = AppState { vault, bridges };
+        let error = answer_secret_request_with(&state, "missing-request", "deny", "typed", None)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no longer pending"),
+            "an unknown request must fail on its own state, not on the platform: {error}"
+        );
     }
 
     #[test]
@@ -1113,32 +1111,9 @@ mod tests {
         assert!(store.profiles.is_empty());
     }
 
-    #[cfg(unix)]
-    fn unix_test_state(dir: &std::path::Path) -> AppState {
-        use std::os::unix::fs::PermissionsExt;
-
-        let stub = dir.join("ssh-stub");
-        let script = r#"#!/bin/sh
-sock=""
-op=""
-argv="$*"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -S) sock="$2"; shift 2 ;;
-    -O) op="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ "$op" = "exit" ]; then rm -f "$sock"; exit 0; fi
-if [ "$op" = "check" ]; then [ -e "$sock" ] && exit 0 || exit 255; fi
-case "$argv" in *PreferredAuthentications=none*) exit 0 ;; esac
-if [ -n "$sock" ]; then : > "$sock"; sleep 30; fi
-exit 0
-"#;
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+    fn state_with_profile(dir: &std::path::Path) -> (AppState, String) {
         use crate::crypto::KdfParams;
+
         let vault = Arc::new(Vault::new(dir.to_path_buf()));
         vault
             .create_with_params(
@@ -1156,53 +1131,56 @@ exit 0
                 Ok(())
             })
             .unwrap();
-
-        let bridges = Arc::new(BridgeManager::for_test(dir, stub));
-        AppState { vault, bridges }
+        let bridges = Arc::new(BridgeManager::for_test(dir));
+        let state = AppState { vault, bridges };
+        let saved = save_profile_to(&state, key_profile(None)).unwrap();
+        (state, saved.id)
     }
 
-    #[cfg(unix)]
     #[test]
     fn delete_profile_closes_any_open_bridge() {
         let dir = tempfile::tempdir().unwrap();
-        let state = unix_test_state(dir.path());
-        let saved = save_profile_to(&state, key_profile(None)).unwrap();
-
-        let (profile, pem) = state
+        let (state, id) = state_with_profile(dir.path());
+        let endpoint = state.bridges.open_placeholder_for_test(&id);
+        let profile = state
             .vault
-            .with_store(|store| Ok((store.profiles[0].clone(), store.keys[0].openssh_pem.clone())))
+            .with_store(|store| Ok(store.profiles[0].clone()))
             .unwrap();
-        let opened = state.bridges.open(&profile, Some(&pem), None).unwrap();
-        assert_eq!(opened.phase, "open");
-        let sock = PathBuf::from(opened.socket_path.unwrap());
-        assert!(sock.exists());
+        assert_eq!(state.bridges.snapshot(&profile).phase, "open");
 
-        delete_profile_from(&state, &saved.id).unwrap();
+        delete_profile_from(&state, &id).unwrap();
 
-        assert!(!sock.exists(), "socket must be revoked on delete_profile");
+        #[cfg(unix)]
+        assert!(
+            !PathBuf::from(&endpoint).exists(),
+            "endpoint must be revoked on delete_profile"
+        );
         assert_eq!(state.bridges.snapshot(&profile).phase, "closed");
         let registry = std::fs::read_to_string(dir.path().join("bridges.json")).unwrap();
-        assert!(!registry.contains(&saved.id));
+        assert!(!registry.contains(&id));
     }
 
-    #[cfg(unix)]
     #[test]
     fn save_profile_closes_open_bridge_when_connection_params_change() {
         let dir = tempfile::tempdir().unwrap();
-        let state = unix_test_state(dir.path());
-        save_profile_to(&state, key_profile(None)).unwrap();
-
-        let (profile, pem) = state
+        let (state, id) = state_with_profile(dir.path());
+        let endpoint = state.bridges.open_placeholder_for_test(&id);
+        let profile = state
             .vault
-            .with_store(|store| Ok((store.profiles[0].clone(), store.keys[0].openssh_pem.clone())))
+            .with_store(|store| Ok(store.profiles[0].clone()))
             .unwrap();
-        let opened = state.bridges.open(&profile, Some(&pem), None).unwrap();
-        assert_eq!(opened.phase, "open");
+        assert_eq!(state.bridges.snapshot(&profile).phase, "open");
 
         let mut updated = key_profile(None);
+        updated.id = Some(id);
         updated.host = "192.0.2.99".into();
         save_profile_to(&state, updated).unwrap();
 
+        #[cfg(unix)]
+        assert!(
+            !PathBuf::from(&endpoint).exists(),
+            "endpoint must be revoked when the connection params change"
+        );
         assert_eq!(state.bridges.snapshot(&profile).phase, "closed");
     }
 }

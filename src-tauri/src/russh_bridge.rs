@@ -1,5 +1,6 @@
-//! Windows-only russh transport: one authenticated russh session per bridge,
-//! reached by agents through a per-bridge interprocess named pipe.
+//! App-held russh transport: one authenticated russh session per bridge,
+//! reached by agents through a per-bridge local socket (a named pipe on
+//! Windows, a filesystem Unix socket elsewhere).
 //!
 //! The app process holds the only copy of any credential. Nothing in this
 //! module writes key material or a password to disk, and every error it
@@ -15,8 +16,12 @@ use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hmac::{Hmac, KeyInit, Mac};
+use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::tokio::{Stream, prelude::*};
-use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
+#[cfg(unix)]
+use interprocess::local_socket::{GenericFilePath, ToFsName};
+#[cfg(windows)]
+use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, client};
 use sha1::Sha1;
@@ -43,7 +48,7 @@ const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const AUTH_FAILED: &str = "authentication failed";
 const NO_ANSWER: &str = "the server did not answer in time";
-const AGENT_UNSUPPORTED: &str = "agent authentication is not supported on the Windows transport; \
+const AGENT_UNSUPPORTED: &str = "agent authentication is not supported on this transport; \
      use a stored key or password for this profile";
 
 /// Credentials for one russh connection, borrowed from the vault only for
@@ -543,23 +548,61 @@ async fn connect_and_authenticate(
 // IPC server
 // ---------------------------------------------------------------------------
 
-/// The display form of a bridge endpoint: a full Windows pipe path. This is
-/// what the registry publishes as `socket_path` and what the client binary
-/// receives via `--endpoint`.
+/// Windows endpoints are named pipes in this display form: what the
+/// registry publishes as `socketPath` and what the client binary receives
+/// via `--endpoint`. Unix endpoints are filesystem paths built by the
+/// bridge manager under its short private socket root.
+#[cfg(windows)]
 pub fn endpoint_for(short_id: &str) -> String {
     format!(r"\\.\pipe\socketkeeper-{short_id}")
 }
 
 /// Strips the `\\.\pipe\` prefix so the remainder can be passed to
 /// interprocess (`GenericNamespaced` prepends the prefix itself).
+#[cfg(windows)]
 fn pipe_name_for(endpoint: &str) -> &str {
     endpoint.strip_prefix(r"\\.\pipe\").unwrap_or(endpoint)
+}
+
+/// Converts a published endpoint string into an interprocess socket name.
+#[cfg(windows)]
+fn socket_name(endpoint: &str) -> std::io::Result<interprocess::local_socket::Name<'_>> {
+    pipe_name_for(endpoint).to_ns_name::<GenericNamespaced>()
+}
+
+/// On Unix the endpoint is the filesystem path of a local socket.
+#[cfg(unix)]
+fn socket_name(endpoint: &str) -> std::io::Result<interprocess::local_socket::Name<'_>> {
+    endpoint.to_fs_name::<GenericFilePath>()
 }
 
 pub struct ServerHandle {
     endpoint: String,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+}
+
+/// A handle whose session task never finishes, for tests that need a bridge
+/// that looks open without a network session (for example command-level
+/// revocation tests). Holds a process-wide runtime so the task stays alive
+/// for the whole test binary.
+#[cfg(test)]
+pub(crate) fn alive_server_for_test(endpoint: &str) -> ServerHandle {
+    use std::sync::OnceLock;
+
+    static TEST_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    let runtime = TEST_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    });
+    let task = runtime.spawn(std::future::pending::<()>());
+    ServerHandle {
+        endpoint: endpoint.to_string(),
+        shutdown: None,
+        task: Some(task),
+    }
 }
 
 impl ServerHandle {
@@ -605,25 +648,24 @@ impl ServerHandle {
     }
 }
 
-/// Binds the per-bridge named pipe and spawns the accept loop. Each
-/// connection is served by its own task over a clone of the session
-/// handle; dropping or aborting the returned handle closes the listener,
+/// Binds the per-bridge local socket (a named pipe on Windows, a filesystem
+/// socket on Unix) and spawns the accept loop. Each connection is served by
+/// its own task over a clone of the session handle; dropping or aborting the
+/// returned handle closes the listener (and reclaims the Unix socket file),
 /// and requesting shutdown disconnects the russh session.
 pub async fn start(
     session: SessionHandle,
-    short_id: &str,
+    endpoint: String,
     secrets: SecretChannel,
     audit: AuditContext,
 ) -> Result<ServerHandle, AppError> {
-    let name = format!("socketkeeper-{short_id}");
-    let name = name
-        .to_ns_name::<GenericNamespaced>()
-        .map_err(|_| bridge_error("could not create the bridge endpoint"))?;
+    let name =
+        socket_name(&endpoint).map_err(|_| bridge_error("could not create the bridge endpoint"))?;
     let listener = ListenerOptions::new()
         .name(name)
+        .try_overwrite(true)
         .create_tokio()
         .map_err(|_| bridge_error("could not open the bridge endpoint"))?;
-    let endpoint = endpoint_for(short_id);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         loop {
@@ -665,9 +707,7 @@ pub async fn start(
 /// before a bridge is reported open (S7).
 pub async fn ping(endpoint: &str) -> Result<(), AppError> {
     let probe = async {
-        let name = pipe_name_for(endpoint)
-            .to_ns_name::<GenericNamespaced>()
-            .map_err(|_| bridge_error(NO_ANSWER))?;
+        let name = socket_name(endpoint).map_err(|_| bridge_error(NO_ANSWER))?;
         let mut stream = Stream::connect(name)
             .await
             .map_err(|_| bridge_error(NO_ANSWER))?;
@@ -2194,12 +2234,56 @@ mod tests {
         assert_eq!(pty_params(&req), ("xterm".to_string(), 80, 24));
     }
 
+    #[cfg(windows)]
     #[test]
     fn endpoint_round_trips_through_pipe_name() {
         let endpoint = endpoint_for("abc123");
         assert_eq!(endpoint, r"\\.\pipe\socketkeeper-abc123");
         assert_eq!(pipe_name_for(&endpoint), "socketkeeper-abc123");
         assert_eq!(pipe_name_for("socketkeeper-abc123"), "socketkeeper-abc123");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_endpoint_overwrites_a_stale_file_and_answers_a_ping() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("abc123.sock");
+        // A crashed process can leave a dead socket file behind; the
+        // listener must replace it instead of refusing to open.
+        std::fs::write(&endpoint, b"stale").unwrap();
+        let name = socket_name(endpoint.to_str().unwrap()).unwrap();
+        let listener = ListenerOptions::new()
+            .name(name)
+            .try_overwrite(true)
+            .create_tokio()
+            .expect("bind unix endpoint over the stale file");
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let frame = read_frame_async(&mut reader).await.unwrap().unwrap();
+            assert_eq!(frame.kind, KIND_REQUEST);
+            assert_eq!(parse_request(&frame.payload).unwrap().op, "ping");
+            write_frame_async(&mut writer, KIND_PONG, b"")
+                .await
+                .unwrap();
+        });
+        ping(endpoint.to_str().unwrap())
+            .await
+            .expect("ping answers");
+        server.await.expect("server task");
+        assert!(
+            !endpoint.exists(),
+            "dropping the listener reclaims the socket file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ping_of_a_missing_unix_endpoint_fails_without_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("abc123.sock");
+        let error = ping(endpoint.to_str().unwrap()).await.unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error}");
     }
 
     // -----------------------------------------------------------------------

@@ -199,7 +199,6 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
     Ok(Some(Frame::new(kind[0], payload)))
 }
 
-#[cfg(windows)]
 pub async fn write_frame_async<W>(writer: &mut W, kind: u8, payload: &[u8]) -> io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -222,7 +221,6 @@ where
     writer.flush().await
 }
 
-#[cfg(windows)]
 pub async fn read_frame_async<R>(reader: &mut R) -> io::Result<Option<Frame>>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -408,7 +406,6 @@ mod tests {
         assert_eq!(frame.kind, KIND_STDIN_EOF);
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn async_frame_round_trip_over_duplex() {
         let (mut client, mut server) = tokio::io::duplex(4096);
