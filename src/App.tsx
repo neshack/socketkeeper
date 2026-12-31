@@ -922,7 +922,13 @@ export default function App() {
           )}
         </main>
 
-        <ActivityPanel open={activityOpen} onClose={() => setActivityOpen(false)} />
+        <ActivityPanel
+          key={selectedSecret ? "all" : (selectedId ?? "all")}
+          open={activityOpen}
+          onClose={() => setActivityOpen(false)}
+          profiles={profiles}
+          selectedProfileId={selectedSecret ? null : selectedId}
+        />
       </div>
 
       {dialog?.kind === "profile" && (

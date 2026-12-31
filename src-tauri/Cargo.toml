@@ -42,6 +42,7 @@ uuid = { version = "1", features = ["v4"] }
 ssh-key = { version = "0.7.0-rc.12", features = ["ppk", "encryption", "std", "ed25519", "rsa", "p256", "dsa"] }
 thiserror = "2"
 crossterm = "0.29"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # The russh transport runs on every desktop platform now.
 russh = { version = "0.66", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "kex-dh", "kex-ecdh"] }

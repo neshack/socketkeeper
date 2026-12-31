@@ -1763,7 +1763,7 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 12px 12px 10px;
+  padding: 12px 10px 10px;
   border-bottom: 1px solid var(--rule);
   flex: none;
 }
@@ -1788,14 +1788,59 @@ select {
 .activity-head-tools {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .activity-live-tag {
   font-size: 11px;
   font-weight: 600;
   color: var(--channel-strong);
-  margin-right: 4px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.activity-scope {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rule);
+  flex: none;
+}
+
+.activity-scope-label {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.activity-scope-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--radius);
+  border: 1px solid var(--rule);
+  background: var(--paper-sunk);
+  color: var(--ink);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.activity-scope-select:hover {
+  border-color: var(--rule-strong);
+}
+
+.activity-notice {
+  margin: 0;
+  padding: 7px 12px;
+  font-size: 11.5px;
+  color: var(--channel-strong);
+  border-bottom: 1px solid var(--rule);
+  flex: none;
 }
 
 .activity-body {
@@ -1845,13 +1890,23 @@ select {
 }
 
 .activity-kind {
-  display: inline-flex;
-  align-items: center;
+  display: flex;
+  align-items: flex-start;
   gap: 5px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--ink-2);
   min-width: 0;
+}
+
+.activity-kind svg {
+  flex: none;
+  margin-top: 1px;
+}
+
+.activity-kind span {
+  min-width: 0;
+  line-height: 1.35;
 }
 
 .activity-kind[data-kind="secret-approved"] {
@@ -1867,8 +1922,25 @@ select {
   color: var(--danger);
 }
 
-.activity-meta-time {
+.activity-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.activity-profile {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
+  color: var(--ink-2);
+}
+
+.activity-meta-time {
+  font-size: 10.5px;
   color: var(--ink-3);
   white-space: nowrap;
   flex: none;

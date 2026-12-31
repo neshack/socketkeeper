@@ -136,6 +136,7 @@ pub fn run() {
             commands::mcp_config,
             commands::list_command_log,
             commands::clear_command_log,
+            commands::export_command_report,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Socketkeeper");

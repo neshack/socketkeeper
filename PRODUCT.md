@@ -35,7 +35,7 @@ Confirmed:
 - Profiles carry host, port, user, auth method, and key reference.
 - Bridges have explicit lifecycle: open, inspect, close. Every desktop platform uses an app-held russh session with human-approved secret injection, exposed through a named pipe on Windows or a Unix domain socket on macOS and Linux.
 - The agent receives a copyable, self-contained command and never receives a secret.
-- A secret-free command activity log shows executions and approval decisions.
+- A secret-free command activity log shows executions and approval decisions per profile and exports a Markdown report with local date/time and detail. The log is capped at 10 MiB and rotation keeps the newest 10,000 entries.
 - A stdio MCP server lets an agent list and use the bridges already open, without ever reading the vault or opening a bridge of its own.
 - A portable guest relay exposes bridges opened inside a VM through a shared folder.
 
@@ -45,10 +45,6 @@ Constraints:
 
 - macOS, Windows x64, and Linux x86_64 are supported (AppImage on Linux). The app holds a russh session in-process on every platform and exposes it through a local endpoint served by `socketkeeper-ssh` (a named pipe on Windows, a Unix domain socket on macOS and Linux). SSH agent authentication is not supported by this transport; profiles that ask for it are refused on open.
 - The app does not proxy or restrict agent commands. It grants transport, records a secret-free command activity log, and gates typed secrets behind human approval in the app.
-
-Open decisions:
-
-- Whether log retention should be bounded beyond the current 200-entry in-memory view of `command-log.jsonl`.
 
 ## Brand Commitments
 

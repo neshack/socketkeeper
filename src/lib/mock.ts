@@ -97,6 +97,15 @@ let commandLog: CommandLogEntry[] = [
     durationMs: 842,
   },
   {
+    ts: now - 1000 * 60 * 9,
+    profileId: "p-billing",
+    label: "API Facturación",
+    kind: "exec",
+    command: "systemctl status nginx --no-pager",
+    exitCode: 0,
+    durationMs: 1280,
+  },
+  {
     ts: now - 1000 * 60 * 18,
     profileId: "p-roadmap",
     label: "Roadmap staging",
@@ -365,10 +374,51 @@ export const mockApi = {
     liveBridges: Object.values(bridges).filter((b) => b.phase === "open").length,
   }),
 
-  listCommandLog: async (): Promise<CommandLogEntry[]> => [...commandLog],
+  listCommandLog: async (profileId: string | null): Promise<CommandLogEntry[]> =>
+    profileId === null ? [...commandLog] : commandLog.filter((entry) => entry.profileId === profileId),
 
-  clearCommandLog: async (): Promise<void> => {
-    commandLog = [];
+  clearCommandLog: async (profileId: string | null): Promise<void> => {
+    commandLog =
+      profileId === null ? [] : commandLog.filter((entry) => entry.profileId !== profileId);
+  },
+
+  exportCommandReport: async (profileId: string | null, path: string): Promise<void> => {
+    const entries = commandLog
+      .filter((entry) => profileId === null || entry.profileId === profileId)
+      .slice()
+      .reverse();
+    const scope =
+      profileId === null ? "Todos los perfiles" : (entries[entries.length - 1]?.label ?? profileId);
+    const lines = [
+      "# Reporte de actividad — Socketkeeper",
+      "",
+      `- **Alcance:** ${scope}`,
+      `- **Generado:** ${new Date().toLocaleString("es")}`,
+      `- **Entradas:** ${entries.length}`,
+      "",
+      "## Actividad",
+      "",
+    ];
+    for (const entry of entries) {
+      lines.push(
+        `### ${new Date(entry.ts).toLocaleString("es")} · ${entry.kind}`,
+        "",
+        `- **Perfil:** ${entry.label}`,
+      );
+      if (entry.command !== null) lines.push(`- **Comando:** \`${entry.command}\``);
+      if (entry.exitCode !== null) lines.push(`- **Salida:** ${entry.exitCode}`);
+      if (entry.durationMs !== null) lines.push(`- **Duración:** ${entry.durationMs} ms`);
+      lines.push("");
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = path.split(/[\\/]/).pop() || "socketkeeper-actividad.md";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   },
 
   /** Las solicitudes de secreto nacen de la sesión russh; el mock no las emite. */

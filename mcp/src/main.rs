@@ -635,6 +635,25 @@ fn append_command_log_at(
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    // Share the app's lock file so a scoped clear in the app never races an
+    // append from this process.
+    let lock_path = path.with_file_name(format!(
+        "{}.lock",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(COMMAND_LOG_FILE)
+    ));
+    let mut lock_options = fs::OpenOptions::new();
+    lock_options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600);
+    }
+    let lock_file = lock_options.open(&lock_path).ok();
+    if let Some(lock) = &lock_file {
+        let _ = lock.lock();
+    }
     let mut options = fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -647,6 +666,7 @@ fn append_command_log_at(
         file.flush()
     });
     let _ = result;
+    drop(lock_file);
 }
 
 fn list_bridges(context: &Context) -> String {

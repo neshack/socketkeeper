@@ -52,8 +52,12 @@ const realApi = {
   bridgeStates: () => invoke<BridgeSnapshot[]>("bridge_states"),
   mcpConfig: () => invoke<McpInfo>("mcp_config"),
 
-  listCommandLog: () => invoke<CommandLogEntry[]>("list_command_log"),
-  clearCommandLog: () => invoke<void>("clear_command_log"),
+  listCommandLog: (profileId: string | null) =>
+    invoke<CommandLogEntry[]>("list_command_log", { profileId }),
+  clearCommandLog: (profileId: string | null) =>
+    invoke<void>("clear_command_log", { profileId }),
+  exportCommandReport: (profileId: string | null, path: string) =>
+    invoke<void>("export_command_report", { profileId, path }),
 
   /** `value` solo viaja para el origen `typed`; la bóveda nunca lo recibe. */
   answerSecretRequest: (

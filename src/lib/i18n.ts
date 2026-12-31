@@ -70,6 +70,8 @@ export function translateError(raw: string): string {
       "No se pudo leer el registro de actividad.",
     "file error: the command log could not be cleared":
       "No se pudo limpiar el registro de actividad.",
+    "file error: the activity report could not be written":
+      "No se pudo escribir el reporte de actividad.",
   };
 
   const trimmed = raw.trim();

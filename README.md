@@ -74,7 +74,9 @@ there is no server, no account, and no escrow.
 - It does not proxy or restrict the agent's commands. The app grants transport and the held russh
   session must see the command stream to relay it and gate typed secrets; every transport appends
   a secret-free activity log (`command-log.jsonl`, shown in the Activity panel) with the command,
-  exit code and duration. Secret values and prompt text are never recorded.
+  exit code and duration. Secret values and prompt text are never recorded. The Activity panel
+  filters by profile and exports a Markdown report with local date/time and detail; the log is
+  capped at 10 MiB and rotation keeps the newest 10,000 entries.
 - It does not hide the mechanism. The endpoint path is the credential, and the interface says so.
 - SSH agent authentication is not supported by the russh transport: a profile that asks for the
   agent's key is refused on open with a clear message; use a stored key or password instead.

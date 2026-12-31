@@ -620,13 +620,31 @@ pub(crate) fn secret_for_answer(
 #[tauri::command]
 pub fn list_command_log(
     state: State<'_, AppState>,
+    profile_id: Option<String>,
 ) -> Result<Vec<crate::command_log::CommandLogEntry>, AppError> {
-    crate::command_log::list(state.bridges.command_log_path())
+    crate::command_log::list_for(state.bridges.command_log_path(), profile_id.as_deref())
 }
 
 #[tauri::command]
-pub fn clear_command_log(state: State<'_, AppState>) -> Result<(), AppError> {
-    crate::command_log::clear(state.bridges.command_log_path())
+pub fn clear_command_log(
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+) -> Result<(), AppError> {
+    crate::command_log::clear_for(state.bridges.command_log_path(), profile_id.as_deref())
+}
+
+#[tauri::command]
+pub fn export_command_report(
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+    path: String,
+) -> Result<(), AppError> {
+    crate::command_log::export_report(
+        state.bridges.command_log_path(),
+        std::path::Path::new(&path),
+        profile_id.as_deref(),
+        crate::model::now_millis(),
+    )
 }
 
 #[tauri::command]
